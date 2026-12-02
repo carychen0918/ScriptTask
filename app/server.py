@@ -528,6 +528,12 @@ class Handler(BaseHTTPRequestHandler):
             kind = "text/javascript; charset=utf-8"
         elif target.suffix == ".svg":
             kind = "image/svg+xml"
+        elif target.suffix == ".png":
+            kind = "image/png"
+        elif target.suffix == ".ico":
+            kind = "image/x-icon"
+        elif target.suffix in {".jpg", ".jpeg"}:
+            kind = "image/jpeg"
         self.send_bytes(target.read_bytes(), kind)
 
 

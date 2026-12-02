@@ -40,7 +40,8 @@ button { cursor: pointer; }
     var(--bg);
 }
 .login-copy { padding: 72px 64px; }
-.mark { width: 42px; height: 42px; border-radius: 13px; background: var(--accent); color: white; display: grid; place-items: center; font-weight: 700; }
+.mark { width: 42px; height: 42px; border-radius: 13px; background: transparent; color: white; display: grid; place-items: center; font-weight: 700; object-fit: cover; flex: 0 0 auto; box-shadow: 0 8px 18px rgba(37, 99, 235, .22); }
+.login-copy .mark { width: 56px; height: 56px; border-radius: 16px; }
 .login-copy h1 { font-size: 42px; line-height: 1.15; margin: 22px 0 10px; letter-spacing: -.03em; }
 .login-copy p { color: var(--muted); max-width: 460px; }
 .points { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 28px; max-width: 520px; }

@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="ScriptTask">
+  <defs>
+    <clipPath id="tile"><rect width="512" height="512" rx="108"/></clipPath>
+  </defs>
+  <rect width="512" height="512" rx="108" fill="#2563eb"/>
+  <g clip-path="url(#tile)">
+    <!-- Stylized Python loop suggesting scheduled automation -->
+    <path fill="#a3e635" d="
+      M 168 132
+      C 168 92 204 68 248 72
+      C 318 78 372 132 378 198
+      C 384 268 344 328 278 348
+      L 278 300
+      C 322 286 348 246 344 202
+      C 340 156 306 122 258 118
+      C 228 116 204 130 204 154
+      C 204 188 236 206 274 214
+      C 330 226 372 268 368 328
+      C 364 392 310 438 248 440
+      C 186 442 138 402 132 344
+      C 126 286 156 246 204 230
+      L 204 274
+      C 176 286 160 312 164 344
+      C 168 382 200 404 248 402
+      C 292 400 326 370 328 330
+      C 330 292 304 268 266 260
+      C 210 248 164 214 164 160
+      C 164 144 164 136 168 132
+      Z"/>
+    <circle cx="156" cy="128" r="46" fill="#a3e635"/>
+    <circle cx="144" cy="118" r="11" fill="#ffffff"/>
+    <circle cx="141" cy="116" r="5.5" fill="#1e40af"/>
+    <!-- Completed task -->
+    <path fill="none" stroke="#ffffff" stroke-width="38" stroke-linecap="round" stroke-linejoin="round"
+          d="M196 250 L236 296 L330 186"/>
+  </g>
+</svg>

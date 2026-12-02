@@ -82,7 +82,7 @@ function showLogin() {
   document.getElementById("app").innerHTML = `
     <div class="login">
       <section class="login-copy">
-        <div class="mark">S</div>
+        <img class="mark" src="/icon.png" width="56" height="56" alt="ScriptTask">
         <h1>把 Python 脚本<br>放进一个桌面调度台</h1>
         <p>定时任务、虚拟环境、在线改代码、流程编排和告警都在本机完成。不需要授权码，也不需要 Docker。</p>
         <div class="points">
@@ -125,7 +125,7 @@ function shell() {
   document.getElementById("app").innerHTML = `
     <div class="shell">
       <aside class="side">
-        <div class="brand"><div class="mark">S</div><div><b>ScriptTask</b><small>轻量调度台</small></div></div>
+        <div class="brand"><img class="mark" src="/icon.png" width="42" height="42" alt="ScriptTask"><div><b>ScriptTask</b><small>轻量调度台</small></div></div>
         <nav class="nav">${nav}</nav>
         <div class="side-foot"><span class="avatar">${esc((state.me.username || "U").slice(0, 1).toUpperCase())}</span><span>${esc(state.me.username)}</span></div>
       </aside>

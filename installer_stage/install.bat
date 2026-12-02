@@ -9,6 +9,6 @@ if errorlevel 1 (
   pause
   exit /b 1
 )
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$w=New-Object -ComObject WScript.Shell; $s=$w.CreateShortcut([Environment]::GetFolderPath('Desktop')+'\ScriptTask.lnk'); $s.TargetPath=Join-Path $env:LOCALAPPDATA 'ScriptTask\ScriptTask.exe'; $s.WorkingDirectory=Join-Path $env:LOCALAPPDATA 'ScriptTask'; $s.Description='ScriptTask desktop'; $s.Save()"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$w=New-Object -ComObject WScript.Shell; $s=$w.CreateShortcut([Environment]::GetFolderPath('Desktop')+'\ScriptTask.lnk'); $s.TargetPath=Join-Path $env:LOCALAPPDATA 'ScriptTask\ScriptTask.exe'; $s.WorkingDirectory=Join-Path $env:LOCALAPPDATA 'ScriptTask'; $s.IconLocation=(Join-Path $env:LOCALAPPDATA 'ScriptTask\ScriptTask.exe') + ',0'; $s.Description='ScriptTask desktop'; $s.Save()"
 start "" "%LOCALAPPDATA%\ScriptTask\ScriptTask.exe"
 exit /b 0
