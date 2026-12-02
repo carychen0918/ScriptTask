@@ -1,0 +1,11 @@
+services:
+  scripttask:
+    build: .
+    ports:
+      - "8731:8731"
+    volumes:
+      - scripttask-data:/app/data
+    restart: unless-stopped
+
+volumes:
+  scripttask-data:
