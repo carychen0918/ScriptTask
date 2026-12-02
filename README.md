@@ -66,6 +66,26 @@ py -3 -m PyInstaller ScriptTask.spec --noconfirm
 
 打包结果在 `dist\ScriptTask\ScriptTask.exe`，双击即可运行，效果和安装版相同。
 
+## 页面参考
+<img width="2559" height="1271" alt="image" src="https://github.com/user-attachments/assets/c744d8c6-5fd3-4c7a-ac19-c1f700b58b67" />
+创建环境
+<img width="2559" height="1271" alt="image" src="https://github.com/user-attachments/assets/6b9fd1b1-5bb5-4e09-aab4-9e5f8d70c361" />
+创建项目
+<img width="2559" height="1271" alt="image" src="https://github.com/user-attachments/assets/bfe878c6-9472-4cdf-a212-50ecbe7bf826" />
+创建任务
+<img width="2559" height="1271" alt="image" src="https://github.com/user-attachments/assets/982cefae-a96a-4b73-8645-2aacc86edc5b" />
+运行任务
+<img width="2559" height="1271" alt="image" src="https://github.com/user-attachments/assets/c3ac8333-a816-4579-9fdd-86b37b26d88c" />
+变量管理
+<img width="2559" height="1271" alt="image" src="https://github.com/user-attachments/assets/ac16a0c1-7470-44d9-8a16-2605a36ffa56" />
+通知配置
+<img width="2559" height="1271" alt="image" src="https://github.com/user-attachments/assets/710e4e24-5041-4723-8942-eda4fc1936c3" />
+本地化用户配置
+<img width="2559" height="1271" alt="image" src="https://github.com/user-attachments/assets/d5705aaa-03ce-4d46-9063-c7bca2a77543" />
+桌面应用
+<img width="1898" height="1248" alt="image" src="https://github.com/user-attachments/assets/cbe9d904-250f-4a01-af00-5270c44def86" />
+<img width="1898" height="1248" alt="image" src="https://github.com/user-attachments/assets/000a263e-7d29-443b-8d06-cc14bddf06aa" />
+
 ## 许可
 
 本项目以 [MIT](LICENSE) 协议开源，可以自由使用、修改和再分发。
