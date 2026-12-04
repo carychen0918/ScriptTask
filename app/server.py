@@ -791,6 +791,10 @@ def list_tasks(h):
         row["depends_on"] = db.loads(row.get("depends_on"), [])
         row["project_name"] = (projects.get(row.get("project_id")) or {}).get("name", "")
         row["env_name"] = envs.get(row.get("env_id"), "")
+        last = db.one("SELECT id, status, started_at, finished_at FROM runs WHERE task_id=? ORDER BY id DESC LIMIT 1", (row["id"],))
+        row["last_run_id"] = last["id"] if last else None
+        row["last_started_at"] = (last or {}).get("started_at") or ""
+        row["last_finished_at"] = (last or {}).get("finished_at") or ""
         items.append(row)
     h.send_json({"ok": True, "items": items})
 
@@ -988,14 +992,26 @@ def project_tree(h, id):
     h.send_json({"ok": True, "items": items, "workdir": project.get("workdir") or ""})
 
 
+def _editable_text(target: Path, data: bytes):
+    name = target.name
+    suffix = target.suffix.lower()
+    if name in {"requirements.txt", "Dockerfile", "Makefile"} or suffix in TEXT_EXT:
+        return True
+    if suffix:
+        return False
+    if b"\x00" in data[:1000]:
+        return False
+    return len(data) <= 1_000_000
+
+
 def read_file(h, id):
     project = _must_project(h.require("projects"), id)
     _, target, rel = _inside_project(project, h.q("path"))
     if not target.is_file():
         raise engine.AppError("文件不存在", 404)
-    if target.suffix.lower() not in TEXT_EXT and target.name not in {"requirements.txt", "Dockerfile", "Makefile"}:
-        raise engine.AppError("这个文件不适合在线编辑")
     data = target.read_bytes()
+    if not _editable_text(target, data):
+        raise engine.AppError("这个文件不适合在线编辑")
     if b"\x00" in data[:1000]:
         raise engine.AppError("不能编辑二进制文件")
     h.send_json({"ok": True, "path": rel, "content": data.decode("utf-8", "replace")[:1_000_000]})
@@ -1374,33 +1390,90 @@ def agent_bundle(h, id):
     h.send_bytes(dest.read_bytes(), "application/zip", f"project-{id}.zip")
 
 
+def _parse_run_time(value):
+    text = (value or "").strip().replace("T", " ")
+    if not text:
+        return ""
+    if len(text) == 16:
+        text += ":00"
+    return text
+
+
 def list_runs(h):
     h.require("logs")
-    status = h.q("status")
-    task_id = h.q("task_id")
-    sql = """SELECT r.*, t.name AS task_name, t.owner_id AS task_owner, t.project_id, w.name AS workflow_name
-             FROM runs r LEFT JOIN tasks t ON t.id=r.task_id LEFT JOIN workflows w ON w.id=r.workflow_id WHERE 1=1"""
+    status = h.q("status").strip()
+    task_id = h.q("task_id").strip()
+    time_from = _parse_run_time(h.q("from") or h.q("start"))
+    time_to = _parse_run_time(h.q("to") or h.q("end"))
+    try:
+        page = max(1, int(h.q("page") or 1))
+    except ValueError:
+        page = 1
+    try:
+        page_size = int(h.q("page_size") or 20)
+    except ValueError:
+        page_size = 20
+    page_size = min(100, max(10, page_size))
+
+    projects = {row["id"]: row for row in db.query("SELECT * FROM projects")}
+    task_rows = db.query("SELECT id, name, owner_id, project_id FROM tasks ORDER BY name COLLATE NOCASE, id DESC")
+    visible_tasks = [row for row in task_rows if access.task_visible(h.user, row, projects)]
+    task_options = [{"id": row["id"], "name": row["name"]} for row in visible_tasks]
+    visible_ids = [row["id"] for row in visible_tasks]
+
+    where = ["1=1"]
     args = []
     if status:
-        sql += " AND r.status=?"
+        where.append("r.status=?")
         args.append(status)
     if task_id:
-        sql += " AND r.task_id=?"
-        args.append(int(task_id))
-    sql += " ORDER BY r.id DESC LIMIT 300"
-    projects = {row["id"]: row for row in db.query("SELECT * FROM projects")}
-    items = []
-    for row in db.query(sql, args):
-        if h.user["role"] == "admin":
-            items.append(row)
-            continue
-        if row.get("task_id"):
-            task = {"id": row["task_id"], "owner_id": row.get("task_owner"), "project_id": row.get("project_id")}
-            if access.task_visible(h.user, task, projects):
-                items.append(row)
-        elif row.get("workflow_id"):
-            items.append(row)
-    h.send_json({"ok": True, "items": items[:200]})
+        try:
+            task_id_int = int(task_id)
+        except ValueError:
+            raise engine.AppError("任务编号不正确")
+        if h.user["role"] != "admin" and task_id_int not in visible_ids:
+            h.send_json({"ok": True, "items": [], "total": 0, "page": page, "page_size": page_size, "tasks": task_options})
+            return
+        where.append("r.task_id=?")
+        args.append(task_id_int)
+    elif h.user["role"] != "admin":
+        if visible_ids:
+            placeholders = ",".join("?" for _ in visible_ids)
+            where.append(f"(r.task_id IN ({placeholders}) OR r.workflow_id IS NOT NULL)")
+            args.extend(visible_ids)
+        else:
+            where.append("r.workflow_id IS NOT NULL")
+    if time_from:
+        where.append("COALESCE(r.started_at, r.created_at) >= ?")
+        args.append(time_from)
+    if time_to:
+        where.append("COALESCE(r.started_at, r.created_at) <= ?")
+        args.append(time_to)
+
+    where_sql = " AND ".join(where)
+    total = db.one(f"SELECT COUNT(*) AS c FROM runs r WHERE {where_sql}", args)["c"]
+    offset = (page - 1) * page_size
+    if offset >= total and total > 0:
+        page = max(1, (total + page_size - 1) // page_size)
+        offset = (page - 1) * page_size
+    items = db.query(
+        f"""SELECT r.*, t.name AS task_name, w.name AS workflow_name
+            FROM runs r
+            LEFT JOIN tasks t ON t.id=r.task_id
+            LEFT JOIN workflows w ON w.id=r.workflow_id
+            WHERE {where_sql}
+            ORDER BY r.id DESC
+            LIMIT ? OFFSET ?""",
+        args + [page_size, offset],
+    )
+    h.send_json({
+        "ok": True,
+        "items": items,
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "tasks": task_options,
+    })
 
 
 def get_run(h, id):

@@ -30,7 +30,8 @@ PAGES = [
 
 
 def now():
-    return datetime.now().replace(microsecond=0).strftime("%Y-%m-%d %H:%M:%S")
+    # Keep millisecond precision so run durations can show 毫秒.
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
 
 
 def loads(text, fallback):

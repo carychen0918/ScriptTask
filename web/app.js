@@ -1,4 +1,19 @@
-const state = { me: null, pages: [], page: "dashboard", title: "总览", timer: null, editing: null, dashTab: "overview" };
+const state = {
+  me: null,
+  pages: [],
+  page: "dashboard",
+  title: "总览",
+  timer: null,
+  editing: null,
+  dashTab: "overview",
+  logStatus: "",
+  logTaskId: "",
+  logTaskName: "",
+  logFrom: "",
+  logTo: "",
+  logPage: 1,
+  logPageSize: 20,
+};
 
 const TITLES = { dashboard: "总览", tasks: "任务", projects: "项目", envs: "环境", workflows: "流程编排", nodes: "节点", logs: "执行记录", files: "文件库", vars: "环境变量", notify: "通知告警", users: "用户权限", assistant: "智能助手", settings: "设置" };
 const MIRRORS = [
@@ -286,23 +301,90 @@ const PAGES = {
   async logs() {
     const status = state.logStatus || "";
     const taskId = state.logTaskId || "";
+    const timeFrom = state.logFrom || "";
+    const timeTo = state.logTo || "";
+    const page = Math.max(1, Number(state.logPage) || 1);
+    const pageSize = Number(state.logPageSize) || 20;
     const params = new URLSearchParams();
+    params.set("page", String(page));
+    params.set("page_size", String(pageSize));
     if (status) params.set("status", status);
     if (taskId) params.set("task_id", taskId);
+    if (timeFrom) params.set("from", timeFrom);
+    if (timeTo) params.set("to", timeTo);
     const data = await api("/api/runs?" + params.toString());
+    state.logPage = data.page || page;
+    state.logPageSize = data.page_size || pageSize;
+    const total = Number(data.total) || 0;
+    const totalPages = Math.max(1, Math.ceil(total / (data.page_size || pageSize)));
+    const statuses = [["", "全部状态"], ["success", "成功"], ["failed", "失败"], ["running", "运行中"], ["queued", "排队"], ["stopped", "已停止"]];
+    const taskOptions = (data.tasks || []).map((item) => `<option value="${item.id}" ${String(item.id) === String(taskId) ? "selected" : ""}>${esc(item.name)}</option>`).join("");
+    const sizeOptions = [10, 20, 50, 100].map((size) => `<option value="${size}" ${Number(data.page_size) === size ? "selected" : ""}>${size} 条/页</option>`).join("");
     document.getElementById("content").innerHTML = `
-      <div class="row" style="margin-bottom:10px">
-        ${taskId ? `<span class="pill">任务：${esc(state.logTaskName || taskId)}</span><button class="btn small" id="clear-task">查看全部任务</button>` : ""}
-        <select id="status"><option value="">全部状态</option>${["success", "failed", "running", "queued", "stopped"].map((item) => `<option ${item === status ? "selected" : ""}>${item}</option>`).join("")}</select>
-        <button class="btn" id="filter">筛选</button>
+      <div class="card filters">
+        <div class="row">
+          <label class="filter-field"><span>任务</span>
+            <select id="task_id"><option value="">全部任务</option>${taskOptions}</select>
+          </label>
+          <label class="filter-field"><span>状态</span>
+            <select id="status">${statuses.map(([value, label]) => `<option value="${value}" ${value === status ? "selected" : ""}>${label}</option>`).join("")}</select>
+          </label>
+          <label class="filter-field"><span>开始时间</span><input type="datetime-local" id="time_from" value="${esc(timeFrom)}"></label>
+          <label class="filter-field"><span>结束时间</span><input type="datetime-local" id="time_to" value="${esc(timeTo)}"></label>
+          <div class="row filter-actions">
+            <button class="btn primary" id="filter">筛选</button>
+            <button class="btn ghost" id="reset-filter">重置</button>
+          </div>
+        </div>
       </div>
-      <div class="card">${table(["记录", "对象", "触发", "状态", "时间", "操作"], data.items.map((row) => [
-        row.id, esc(row.task_name || row.workflow_name || ""), esc(row.trigger || ""), pill(row.status), esc(row.started_at || row.created_at),
-        `<button class="btn small" data-log="${row.id}">日志</button> ${row.status === "running" || row.status === "queued" ? `<button class="btn small danger" data-stop="${row.id}">停止</button>` : ""} <a class="btn small" href="/api/runs/${row.id}/log?download=1">下载</a>`
-      ]))}</div>`;
-    document.getElementById("filter").onclick = () => { state.logStatus = val("status"); go("logs"); };
-    const clearTask = document.getElementById("clear-task");
-    if (clearTask) clearTask.onclick = () => { state.logTaskId = ""; state.logTaskName = ""; go("logs"); };
+      <div class="card">
+        <div class="row pager-bar">
+          <div class="muted">共 ${total} 条，第 ${state.logPage}/${totalPages} 页</div>
+          <div class="row">
+            <select id="page_size">${sizeOptions}</select>
+            <button class="btn small" id="prev-page" ${state.logPage <= 1 ? "disabled" : ""}>上一页</button>
+            <button class="btn small" id="next-page" ${state.logPage >= totalPages ? "disabled" : ""}>下一页</button>
+          </div>
+        </div>
+        ${table(["记录", "对象", "触发", "状态", "开始时间", "时长", "操作"], data.items.map((row) => [
+          row.id, esc(row.task_name || row.workflow_name || ""), esc(row.trigger || ""), pill(row.status), esc(row.started_at || row.created_at || "—"),
+          esc(runDuration(row) || "—"),
+          `<button class="btn small" data-log="${row.id}">日志</button> ${row.status === "running" || row.status === "queued" ? `<button class="btn small danger" data-stop="${row.id}">停止</button>` : ""} <a class="btn small" href="/api/runs/${row.id}/log?download=1">下载</a>`
+        ]))}
+      </div>`;
+    const applyFilter = (resetPage = true) => {
+      state.logTaskId = val("task_id");
+      const selected = (data.tasks || []).find((item) => String(item.id) === String(state.logTaskId));
+      state.logTaskName = selected ? selected.name : "";
+      state.logStatus = val("status");
+      state.logFrom = val("time_from");
+      state.logTo = val("time_to");
+      state.logPageSize = Number(val("page_size") || 20);
+      if (resetPage) state.logPage = 1;
+      go("logs");
+    };
+    document.getElementById("filter").onclick = () => applyFilter(true);
+    document.getElementById("reset-filter").onclick = () => {
+      state.logTaskId = "";
+      state.logTaskName = "";
+      state.logStatus = "";
+      state.logFrom = "";
+      state.logTo = "";
+      state.logPage = 1;
+      state.logPageSize = 20;
+      go("logs");
+    };
+    document.getElementById("page_size").onchange = () => applyFilter(true);
+    document.getElementById("prev-page").onclick = () => {
+      if (state.logPage <= 1) return;
+      state.logPage -= 1;
+      go("logs");
+    };
+    document.getElementById("next-page").onclick = () => {
+      if (state.logPage >= totalPages) return;
+      state.logPage += 1;
+      go("logs");
+    };
     document.querySelectorAll("[data-log]").forEach((button) => button.onclick = () => showLog(button.dataset.log));
     document.querySelectorAll("[data-stop]").forEach((button) => button.onclick = async () => { await api(`/api/runs/${button.dataset.stop}/stop`, { method: "POST", body: {} }); go("logs"); });
   },
@@ -433,12 +515,40 @@ const PAGES = {
   },
 };
 
+function parseStamp(value) {
+  const text = String(value || "").trim();
+  if (!text) return NaN;
+  // Support both "YYYY-MM-DD HH:MM:SS" and "...SS.mmm".
+  return Date.parse(text.replace(" ", "T"));
+}
+function formatDuration(ms) {
+  let left = Math.max(0, Math.round(Number(ms) || 0));
+  const hours = Math.floor(left / 3600000);
+  left %= 3600000;
+  const minutes = Math.floor(left / 60000);
+  left %= 60000;
+  const seconds = Math.floor(left / 1000);
+  const millis = left % 1000;
+  const parts = [];
+  if (hours) parts.push(`${hours}小时`);
+  if (minutes) parts.push(`${minutes}分`);
+  if (seconds) parts.push(`${seconds}秒`);
+  if (millis || !parts.length) parts.push(`${millis}毫秒`);
+  return parts.join("");
+}
 function spent(start, end) {
-  const a = Date.parse(String(start || "").replace(" ", "T"));
-  const b = Date.parse(String(end || "").replace(" ", "T"));
+  const a = parseStamp(start);
+  const b = typeof end === "number" ? end : parseStamp(end);
   if (!a || !b || b < a) return "";
-  const sec = (b - a) / 1000;
-  return sec >= 60 ? `${Math.floor(sec / 60)} 分 ${Math.round(sec % 60)} 秒` : `${sec.toFixed(1)} 秒`;
+  return formatDuration(b - a);
+}
+function runDuration(row) {
+  if (!row) return "";
+  const start = row.started_at || row.created_at;
+  if (!start) return "";
+  if (row.finished_at) return spent(start, row.finished_at);
+  if (row.status === "running") return spent(start, Date.now());
+  return "";
 }
 function uptimeText(sec) {
   const value = Number(sec) || 0;
@@ -508,8 +618,8 @@ function dashTasks(data) {
   const paused = Math.max(0, data.counts.tasks - data.counts.enabled);
   const recent = (data.recent || []).map((row) => {
     const name = row.task_id ? `<button class="linkish" data-open-task="${row.task_id}" data-task-label="${esc(row.task_name || "")}">${esc(row.task_name || "任务")}</button>` : esc(row.workflow_name || "流程");
-    const cost = spent(row.started_at, row.finished_at);
-    return `<div class="dist"><div>${name}<div class="muted">${esc(row.started_at || row.created_at || "")}</div></div><div class="row">${pill(row.status)}${row.id ? `<button class="linkish" data-log="${row.id}">${esc(cost || "日志")}</button>` : ""}</div></div>`;
+    const cost = runDuration(row);
+    return `<div class="dist"><div>${name}<div class="muted">${esc(row.started_at || row.created_at || "")}${cost ? ` · ${esc(cost)}` : ""}</div></div><div class="row">${pill(row.status)}${row.id ? `<button class="linkish" data-log="${row.id}">日志</button>` : ""}</div></div>`;
   }).join("") || `<p class="muted">还没有执行记录。</p>`;
   const upcoming = (data.upcoming || []).length ? data.upcoming.map((row) => `<div class="dist"><button class="linkish" data-open-task="${row.id}" data-task-label="${esc(row.name)}">${esc(row.name)}</button><span class="muted">${esc(row.next_run_at)}</span></div>`).join("") : `<p class="muted">没有排期。手动任务不会自动跑。</p>`;
   return `<section class="board"><b>任务状态分布</b><div class="muted">当前任务状态</div><div class="split-2" style="margin-top:12px">${kpi("green", data.counts.enabled, "运行中")}${kpi("orange", paused, "已暂停")}</div></section>
@@ -616,6 +726,9 @@ function openTaskRuns(id, name) {
   state.logTaskId = String(id);
   state.logTaskName = name || "";
   state.logStatus = "";
+  state.logFrom = "";
+  state.logTo = "";
+  state.logPage = 1;
   go("logs");
 }
 function meter(label, value) {
@@ -628,14 +741,26 @@ function table(heads, rows) {
 function taskTable(items) {
   state.taskItems = items;
   if (!items.length) return `<p class="muted">这里还是空的。</p>`;
-  return `<div class="task-list">${items.map((item) => `<article class="task-card">
-    <div><b>${esc(item.name)}</b> ${pill(item.last_status)}<div class="muted">${esc(item.project_name || "未绑定项目")} · ${esc(item.command)}</div></div>
+  return `<div class="task-list">${items.map((item) => {
+    const lastCost = spent(item.last_started_at, item.last_finished_at);
+    return `<article class="task-card">
+    <div><b>${esc(item.name)}</b> ${pill(item.last_status)}<div class="muted">${esc(item.project_name || "未绑定项目")} · ${esc(item.command)}</div>${lastCost ? `<div class="muted">最近时长 ${esc(lastCost)}</div>` : ""}</div>
     <div><div class="muted">调度</div>${pill(item.schedule_type)}<div class="muted">下次 ${esc(item.next_run_at || "—")}</div></div>
-    <div class="row"><button class="btn small primary" data-run="${item.id}">运行</button><button class="btn small" data-edit="${item.id}">编辑</button><button class="btn small" data-toggle="${item.id}">${item.enabled ? "暂停" : "启用"}</button><button class="btn small danger" data-del="${item.id}">删除</button></div>
-  </article>`).join("")}</div>`;
+    <div class="row">
+      <button class="btn small primary" data-run="${item.id}">运行</button>
+      <button class="btn small" data-runs="${item.id}" data-task-label="${esc(item.name)}">执行记录</button>
+      ${item.last_run_id ? `<button class="btn small" data-log="${item.last_run_id}">最近日志</button>` : ""}
+      <button class="btn small" data-edit="${item.id}">编辑</button>
+      <button class="btn small" data-toggle="${item.id}">${item.enabled ? "暂停" : "启用"}</button>
+      <button class="btn small danger" data-del="${item.id}">删除</button>
+    </div>
+  </article>`;
+  }).join("")}</div>`;
 }
 function bindTasks() {
   document.querySelectorAll("[data-run]").forEach((button) => button.onclick = async () => { const data = await api(`/api/tasks/${button.dataset.run}/run`, { method: "POST", body: {} }); toast("已开始，记录 " + data.run_id); showLog(data.run_id); });
+  document.querySelectorAll("[data-runs]").forEach((button) => button.onclick = () => openTaskRuns(button.dataset.runs, button.dataset.taskLabel));
+  document.querySelectorAll("[data-log]").forEach((button) => button.onclick = () => showLog(button.dataset.log));
   document.querySelectorAll("[data-edit]").forEach((button) => button.onclick = () => taskDialog(state.taskItems.find((item) => item.id === Number(button.dataset.edit))));
   document.querySelectorAll("[data-toggle]").forEach((button) => button.onclick = async () => { await api(`/api/tasks/${button.dataset.toggle}/toggle`, { method: "POST", body: {} }); go("tasks"); });
   document.querySelectorAll("[data-del]").forEach((button) => button.onclick = async () => { if (await confirmBox("删除这个任务？")) { await api(`/api/tasks/${button.dataset.del}`, { method: "DELETE" }); go("tasks"); } });
@@ -787,6 +912,7 @@ function taskDialog(task = {}) {
   };
 }
 
+const SOURCE_LABELS = { empty: "空白模板", folder: "绑定本机目录", git: "Git 仓库", zip: "上传 ZIP" };
 function projectDraft() {
   return {
     name: val("name"),
@@ -805,13 +931,14 @@ function projectDraft() {
   };
 }
 function projectDialog(project = {}, draft = null) {
+  const editing = !!project.id;
   const name = draft ? draft.name : (project.name || "");
   const description = draft ? draft.description : (project.description || "");
   const tags = draft ? draft.tags : (project.tags || "");
   const envId = draft ? draft.env_id : project.env_id;
-  const sourceType = draft ? draft.source_type : "empty";
+  const sourceType = draft ? draft.source_type : (project.source_type || "empty");
   const template = draft ? draft.template : "hello";
-  const folderPath = draft ? draft.path : "";
+  const folderPath = draft ? draft.path : (project.path || "");
   const workdir = draft ? draft.workdir : (project.workdir || "");
   const gitUrl = draft ? draft.git_url : (project.git_url || "");
   const gitBranch = draft ? (draft.git_branch || "main") : (project.git_branch || "main");
@@ -819,26 +946,36 @@ function projectDialog(project = {}, draft = null) {
   const gitPassword = draft ? draft.git_password : "";
   const gitInterval = draft ? draft.git_interval_sec : (project.git_interval_sec || 0);
   const picked = (value, current) => value === current ? "selected" : "";
-  modal(`<h3>${project.id ? "编辑项目" : "新建项目"}</h3>
+  const sourceLabel = SOURCE_LABELS[sourceType] || sourceType || "未知";
+  const sourceCreate = `<label class="field"><span>来源</span><select id="source_type"><option value="empty" ${picked("empty", sourceType)}>空白模板</option><option value="folder" ${picked("folder", sourceType)}>绑定本机目录</option><option value="git" ${picked("git", sourceType)}>Git 仓库</option></select></label>
+    <label class="field" id="tpl"><span>模板</span><select id="template"><option value="hello" ${picked("hello", template)}>示例脚本</option><option value="blank" ${picked("blank", template)}>空脚本</option><option value="fetch" ${picked("fetch", template)}>网页采集</option><option value="browser" ${picked("browser", template)}>Playwright 骨架</option></select></label>
+    <div id="folder" hidden><label class="field"><span>目录</span><span class="row"><input id="path" style="flex:1" value="${esc(folderPath)}"><button class="btn" id="browse" type="button">浏览</button></span></label></div>
+    <div id="git" hidden><label class="field"><span>仓库地址</span><input id="git_url" placeholder="https://github.com/user/repo.git" value="${esc(gitUrl)}"></label><div class="row"><input id="git_branch" placeholder="分支" value="${esc(gitBranch)}"><input id="git_username" placeholder="用户名" value="${esc(gitUsername)}"><input id="git_password" type="password" placeholder="密码，可空" value="${esc(gitPassword)}"></div><label class="field"><span>定时拉取，0 表示不自动</span><input id="git_interval_sec" type="number" value="${esc(gitInterval)}"></label></div>`;
+  const sourceEdit = `<label class="field"><span>来源</span><input id="source_type_label" value="${esc(sourceLabel)}" readonly><input id="source_type" type="hidden" value="${esc(sourceType)}"></label>
+    <label class="field"><span>${sourceType === "folder" ? "绑定目录" : "项目目录"}</span><input id="path" value="${esc(folderPath)}" readonly></label>
+    <label class="field"><span>工作路径，相对项目根目录</span><input id="workdir" value="${esc(workdir)}" placeholder="/"></label>
+    <div id="git" ${sourceType === "git" ? "" : "hidden"}>
+      <label class="field"><span>仓库地址</span><input id="git_url" value="${esc(gitUrl)}" placeholder="https://github.com/user/repo.git"></label>
+      <div class="row"><input id="git_branch" value="${esc(gitBranch)}" placeholder="分支"><input id="git_username" value="${esc(gitUsername)}" placeholder="用户名"><input id="git_password" type="password" placeholder="${project.has_git_password ? "已保存，留空不修改，填 - 清除" : "密码，可空"}" value="${esc(gitPassword)}"></div>
+      <label class="field"><span>定时拉取秒数，0 表示不自动</span><input id="git_interval_sec" type="number" value="${esc(gitInterval)}"></label>
+    </div>
+    <p class="muted">来源和项目目录创建后不能改，只能查看。Git 信息和工作路径可以继续调整。</p>`;
+  modal(`<h3>${editing ? "编辑项目" : "新建项目"}</h3>
     <label class="field"><span>名称</span><input id="name" value="${esc(name)}"></label>
     <label class="field"><span>说明</span><input id="description" value="${esc(description)}"></label>
     <label class="field"><span>标签，用逗号分隔</span><input id="tags" value="${esc(tags)}"></label>
     <label class="field"><span>环境</span><select id="env_id">${options(state.cache.envs || [], envId)}</select></label>
-    ${project.id ? "" : `<label class="field"><span>来源</span><select id="source_type"><option value="empty" ${picked("empty", sourceType)}>空白模板</option><option value="folder" ${picked("folder", sourceType)}>绑定本机目录</option><option value="git" ${picked("git", sourceType)}>Git 仓库</option></select></label>
-      <label class="field" id="tpl"><span>模板</span><select id="template"><option value="hello" ${picked("hello", template)}>示例脚本</option><option value="blank" ${picked("blank", template)}>空脚本</option><option value="fetch" ${picked("fetch", template)}>网页采集</option><option value="browser" ${picked("browser", template)}>Playwright 骨架</option></select></label>
-      <div id="folder" hidden><label class="field"><span>目录</span><span class="row"><input id="path" style="flex:1" value="${esc(folderPath)}"><button class="btn" id="browse" type="button">浏览</button></span></label></div>
-      <div id="git" hidden><label class="field"><span>仓库地址</span><input id="git_url" placeholder="https://github.com/user/repo.git" value="${esc(gitUrl)}"></label><div class="row"><input id="git_branch" placeholder="分支" value="${esc(gitBranch)}"><input id="git_username" placeholder="用户名" value="${esc(gitUsername)}"><input id="git_password" type="password" placeholder="密码，可空" value="${esc(gitPassword)}"></div><label class="field"><span>定时拉取，0 表示不自动</span><input id="git_interval_sec" type="number" value="${esc(gitInterval)}"></label></div>`}
-    ${project.id ? `<label class="field"><span>工作路径，相对项目根目录</span><input id="workdir" value="${esc(workdir)}"></label><label class="field"><span>Git 地址</span><input id="git_url" value="${esc(gitUrl)}"></label><div class="row"><input id="git_branch" value="${esc(gitBranch)}"><input id="git_username" value="${esc(gitUsername)}" placeholder="用户名"><input id="git_password" type="password" placeholder="${project.has_git_password ? "已保存，留空不修改，填 - 清除" : "密码"}" value="${esc(gitPassword)}"></div><label class="field"><span>定时拉取秒数</span><input id="git_interval_sec" type="number" value="${esc(gitInterval)}"></label>` : ""}
+    ${editing ? sourceEdit : sourceCreate}
     <div class="actions"><button class="btn ghost" id="cancel">取消</button><button class="btn primary" id="save">保存</button></div>`);
   document.getElementById("cancel").onclick = closeModal;
   const source = document.getElementById("source_type");
   const applySource = () => {
-    if (!source) return;
+    if (!source || editing) return;
     document.getElementById("tpl").hidden = source.value !== "empty";
     document.getElementById("folder").hidden = source.value !== "folder";
     document.getElementById("git").hidden = source.value !== "git";
   };
-  if (source) {
+  if (source && !editing) {
     source.onchange = applySource;
     applySource();
   }
@@ -853,12 +990,31 @@ function projectDialog(project = {}, draft = null) {
     }, restore, current.path || "");
   };
   document.getElementById("save").onclick = async () => {
-    const body = { name: val("name"), description: val("description"), tags: val("tags"), env_id: val("env_id") || null, workdir: val("workdir"), git_url: val("git_url"), git_branch: val("git_branch"), git_username: val("git_username"), git_password: val("git_password"), git_interval_sec: Number(val("git_interval_sec") || 0) };
-    if (!project.id) { body.source_type = val("source_type"); body.template = val("template"); body.path = val("path"); }
+    const body = {
+      name: val("name"),
+      description: val("description"),
+      tags: val("tags"),
+      env_id: val("env_id") || null,
+      workdir: val("workdir"),
+      git_url: val("git_url"),
+      git_branch: val("git_branch"),
+      git_username: val("git_username"),
+      git_password: val("git_password"),
+      git_interval_sec: Number(val("git_interval_sec") || 0),
+    };
+    if (!editing) {
+      body.source_type = val("source_type");
+      body.template = val("template");
+      body.path = val("path");
+    }
     try {
-      const data = await api(project.id ? `/api/projects/${project.id}` : "/api/projects", { method: project.id ? "PUT" : "POST", body });
-      closeModal(); toast(data.warning || "项目已保存", !data.warning); go("projects");
-    } catch (error) { toast(error.message, false); }
+      const data = await api(editing ? `/api/projects/${project.id}` : "/api/projects", { method: editing ? "PUT" : "POST", body });
+      closeModal();
+      toast(data.warning || "项目已保存", !data.warning);
+      go("projects");
+    } catch (error) {
+      toast(error.message, false);
+    }
   };
 }
 function uploadDialog() {
@@ -898,46 +1054,132 @@ function bindProjects() {
   document.querySelectorAll("[data-del-project]").forEach((button) => button.onclick = async () => { if (await confirmBox("删除项目记录？绑定的外部目录不会被删掉。")) { await api(`/api/projects/${button.dataset.delProject}`, { method: "DELETE" }); go("projects"); } });
 }
 async function projectFiles(id) {
-  const [tree, project] = await Promise.all([api(`/api/projects/${id}/tree`), api("/api/projects")]);
+  const [treeData, project] = await Promise.all([api(`/api/projects/${id}/tree`), api("/api/projects")]);
   const current = project.items.find((item) => item.id === id);
-  state.files = tree.items;
+  state.files = treeData.items;
+  state.openPath = "";
+  state.fileReq = 0;
   document.getElementById("content").innerHTML = `
     <div class="row" style="margin-bottom:10px"><button class="btn" id="back">返回</button><b>${esc(current?.name || "")}</b><input id="find" placeholder="搜索文件内容"><button class="btn" id="search">搜索</button><button class="btn" id="new">新建文件</button></div>
     <div class="split"><div class="card tree" id="tree"></div><div class="card"><div class="row"><span id="filepath" class="muted">选择左侧文件</span><button class="btn primary" id="save">保存</button></div><div id="hits"></div><div class="codebox"><pre class="gutter" id="gutter">1</pre><textarea id="code" spellcheck="false"></textarea></div></div></div>`;
-  drawTree();
-  document.getElementById("back").onclick = () => { state.editing = null; go("projects"); };
+  const treeBox = document.getElementById("tree");
+  treeBox.onclick = (event) => {
+    const button = event.target.closest("button[data-path]");
+    if (!button || !treeBox.contains(button)) return;
+    const path = button.getAttribute("data-path") || "";
+    if (path) openFile(id, path);
+  };
+  document.getElementById("back").onclick = () => { state.editing = null; state.openPath = ""; go("projects"); };
   document.getElementById("code").oninput = updateGutter;
+  document.getElementById("code").onscroll = syncGutterScroll;
   document.getElementById("save").onclick = saveOpenFile;
   document.getElementById("search").onclick = async () => {
     const data = await api(`/api/projects/${id}/search?q=${encodeURIComponent(val("find"))}`);
-    document.getElementById("hits").innerHTML = data.items.slice(0, 20).map((item) => `<button class="btn small" data-hit="${esc(item.path)}">${esc(item.path)}:${item.line}</button>`).join(" ");
-    document.querySelectorAll("[data-hit]").forEach((button) => button.onclick = () => openFile(id, button.dataset.hit));
+    document.getElementById("hits").innerHTML = data.items.slice(0, 20).map((item) => `<button class="btn small" data-hit="${esc(item.path)}">${esc(item.path)}:${item.line}</button>`).join(" ") || `<span class="muted">没有匹配</span>`;
+    document.querySelectorAll("#hits [data-hit]").forEach((button) => button.onclick = () => openFile(id, button.getAttribute("data-hit") || ""));
   };
-  document.getElementById("new").onclick = async () => {
-    const path = prompt("相对路径，例如 spider/run.py");
-    if (!path) return;
-    await api(`/api/projects/${id}/file`, { method: "PUT", body: { path, content: "" } });
-    openFile(id, path);
+  document.getElementById("new").onclick = () => newProjectFile(id);
+  drawTree();
+}
+function defaultFileContent(path) {
+  const name = String(path || "").replace(/\\/g, "/").split("/").pop() || "";
+  if (name.toLowerCase().endsWith(".py")) {
+    return "# -*- coding: utf-8 -*-\n\ndef main():\n    print(\"hello\")\n\n\nif __name__ == \"__main__\":\n    main()\n";
+  }
+  return "";
+}
+function newProjectFile(id) {
+  modal(`<h3>新建文件</h3>
+    <label class="field"><span>相对路径，例如 main.py 或 spider/run.py</span><input id="new_path" value="main.py" placeholder="main.py"></label>
+    <p class="muted">可带目录，中间文件夹会自动创建。</p>
+    <div class="actions"><button class="btn ghost" id="cancel">取消</button><button class="btn primary" id="ok">创建</button></div>`);
+  const input = document.getElementById("new_path");
+  input.focus();
+  input.select();
+  document.getElementById("cancel").onclick = closeModal;
+  const submit = async () => {
+    const path = val("new_path").trim().replace(/\\/g, "/").replace(/^\/+/, "");
+    if (!path) return toast("请填写文件路径", false);
+    if (path.includes("..")) return toast("路径不能包含 ..", false);
+    try {
+      await api(`/api/projects/${id}/file`, { method: "PUT", body: { path, content: defaultFileContent(path) } });
+      closeModal();
+      toast("文件已创建");
+      const tree = await api(`/api/projects/${id}/tree`);
+      state.files = tree.items;
+      drawTree();
+      await openFile(id, path);
+    } catch (error) {
+      toast(error.message || "创建失败", false);
+    }
+  };
+  document.getElementById("ok").onclick = submit;
+  input.onkeydown = (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      submit();
+    }
   };
 }
-function drawTree() {
-  document.getElementById("tree").innerHTML = state.files.map((item) => `<button data-path="${esc(item.path)}">${esc(item.path)}</button>`).join("") || `<p class="muted">目录是空的</p>`;
-  document.querySelectorAll("[data-path]").forEach((button) => button.onclick = () => openFile(state.editing.id, button.dataset.path));
+function drawTree(activePath = state.openPath || "") {
+  const root = document.getElementById("tree");
+  if (!root) return;
+  root.innerHTML = state.files.map((item) => {
+    const on = item.path === activePath ? " on" : "";
+    return `<button type="button" class="${on.trim()}" data-path="${esc(item.path)}" title="${esc(item.path)}">${esc(item.path)}</button>`;
+  }).join("") || `<p class="muted">目录是空的</p>`;
+}
+function syncGutterScroll() {
+  const code = document.getElementById("code");
+  const gutter = document.getElementById("gutter");
+  if (code && gutter) gutter.scrollTop = code.scrollTop;
 }
 async function openFile(id, path) {
-  const data = await api(`/api/projects/${id}/file?path=${encodeURIComponent(path)}`);
-  state.openPath = data.path;
-  document.getElementById("filepath").textContent = data.path;
-  document.getElementById("code").value = data.content;
+  path = String(path || "").trim();
+  if (!path || !id) return;
+  const req = (state.fileReq = (state.fileReq || 0) + 1);
+  const filepath = document.getElementById("filepath");
+  const code = document.getElementById("code");
+  if (!filepath || !code) return;
+  drawTree(path);
+  filepath.textContent = `加载中… ${path}`;
+  code.value = "";
   updateGutter();
+  try {
+    const data = await api(`/api/projects/${id}/file?path=${encodeURIComponent(path)}`);
+    if (req !== state.fileReq) return;
+    state.openPath = data.path;
+    filepath.textContent = data.path;
+    code.value = data.content ?? "";
+    code.scrollTop = 0;
+    updateGutter();
+    syncGutterScroll();
+    drawTree(data.path);
+    code.focus({ preventScroll: true });
+  } catch (error) {
+    if (req !== state.fileReq) return;
+    filepath.textContent = path;
+    code.value = "";
+    updateGutter();
+    toast(error.message || "打开失败", false);
+  }
 }
 function updateGutter() {
-  const lines = document.getElementById("code").value.split("\n").length;
-  document.getElementById("gutter").textContent = Array.from({ length: lines }, (_, index) => index + 1).join("\n");
+  const code = document.getElementById("code");
+  const gutter = document.getElementById("gutter");
+  if (!code || !gutter) return;
+  const lines = Math.max(1, code.value.split("\n").length);
+  gutter.textContent = Array.from({ length: lines }, (_, index) => index + 1).join("\n");
+  syncGutterScroll();
 }
 async function saveOpenFile() {
-  await api(`/api/projects/${state.editing.id}/file`, { method: "PUT", body: { path: state.openPath, content: document.getElementById("code").value } });
-  toast("已写入磁盘");
+  if (!state.openPath) return toast("请先选择或新建一个文件", false);
+  try {
+    await api(`/api/projects/${state.editing.id}/file`, { method: "PUT", body: { path: state.openPath, content: document.getElementById("code").value } });
+    toast("已写入磁盘");
+  } catch (error) {
+    toast(error.message || "保存失败", false);
+  }
 }
 function bindEnvs() {
   document.querySelectorAll("[data-pip]").forEach((button) => button.onclick = () => pipDialog(Number(button.dataset.pip)));
@@ -1207,15 +1449,28 @@ async function loadHistory(id) {
   box.innerHTML = `<b>运行历史</b>` + table(["编号", "触发", "状态", "开始", "错误"], data.items.map((item) => [item.id, esc(item.trigger), pill(item.status), esc(item.started_at || ""), esc(item.error || "")]));
 }
 async function showLog(id) {
-  modal(`<h3>执行日志 #${id}</h3><pre class="log" id="runlog"></pre><div class="actions"><button class="btn danger" id="stop">停止</button><button class="btn" id="close">关闭</button></div>`);
+  modal(`<h3>执行日志 #${id}</h3><p class="muted" id="runmeta">加载中…</p><pre class="log" id="runlog"></pre><div class="actions"><button class="btn danger" id="stop">停止</button><button class="btn" id="close">关闭</button></div>`);
   let stopped = false;
   document.getElementById("close").onclick = () => { stopped = true; closeModal(); };
   document.getElementById("stop").onclick = () => api(`/api/runs/${id}/stop`, { method: "POST", body: {} });
   const tick = async () => {
     if (stopped) return;
-    const data = await api(`/api/runs/${id}/log`);
+    const [data, detail] = await Promise.all([
+      api(`/api/runs/${id}/log`),
+      api(`/api/runs/${id}`).catch(() => null),
+    ]);
+    const meta = document.getElementById("runmeta");
     const box = document.getElementById("runlog");
     if (!box) return;
+    if (meta && detail?.item) {
+      const item = { ...detail.item, status: data.status || detail.item.status };
+      const cost = runDuration(item);
+      meta.textContent = [
+        `状态 ${({ success: "成功", failed: "失败", running: "运行中", queued: "排队", stopped: "已停止" }[item.status] || item.status || "—")}`,
+        item.started_at ? `开始 ${item.started_at}` : "",
+        cost ? `时长 ${cost}` : "",
+      ].filter(Boolean).join(" · ");
+    }
     box.textContent = data.text || "等待输出…";
     box.scrollTop = box.scrollHeight;
     if (data.status === "running" || data.status === "queued") setTimeout(tick, 1000);
