@@ -2,8 +2,11 @@
 
 import json
 import os
+import posixpath
 import queue
+import re
 import secrets
+import shlex
 import shutil
 import subprocess
 import sys
@@ -14,7 +17,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.parse import quote, urlsplit, urlunsplit
 
-from app import cronutil, db, notify, system
+from app import cronutil, db, notify, remote, system
 from app.config import DATA
 
 _processes = {}
@@ -38,6 +41,8 @@ def norm_dt(value):
     if not value:
         return None
     text = str(value).strip().replace("T", " ")
+    if "." in text:
+        text = text.split(".", 1)[0]
     if len(text) == 16:
         text += ":00"
     datetime.strptime(text, "%Y-%m-%d %H:%M:%S")
@@ -79,6 +84,155 @@ def env_map():
     for row in db.query("SELECT key, value FROM env_vars ORDER BY key"):
         values[row["key"]] = row["value"]
     return values
+
+
+def library_path():
+    try:
+        row = db.one("SELECT path FROM file_libraries ORDER BY id LIMIT 1")
+    except Exception:
+        row = None
+    if row and str(row.get("path") or "").strip():
+        return str(row["path"]).strip()
+    value = db.setting("file_root", "")
+    if isinstance(value, dict):
+        value = value.get("path") or ""
+    return str(value or "").strip()
+
+
+def task_cwd(task):
+    work = (task.get("workdir") or "").strip()
+    if work:
+        return work
+    if task.get("project_id"):
+        project = db.one("SELECT * FROM projects WHERE id=?", (task["project_id"],))
+        if project:
+            return project_cwd(project)
+    root = library_path()
+    if root and os.path.isdir(root):
+        return root
+    return str(DATA)
+
+
+_SCRIPT_SKIP = {".git", "__pycache__", "node_modules", ".venv", "venv", ".idea", ".mypy_cache"}
+
+
+def split_command(command):
+    text = (command or "").strip()
+    if not text:
+        return []
+    try:
+        return shlex.split(text, posix=(os.name != "nt"))
+    except ValueError:
+        return text.split()
+
+
+def script_index(parts):
+    if not parts:
+        return None
+    head = Path(parts[0]).name.lower()
+    index = 0
+    if head in {"python", "python.exe", "python3", "python3.exe", "py", "py.exe"} or re.fullmatch(r"python\d+(\.\d+)?(\.exe)?", head):
+        index = 1
+        while index < len(parts):
+            token = parts[index]
+            if token == "-m" or token in {"-c", "-W", "-X"}:
+                return None
+            if token.startswith("-") and token != "-":
+                index += 1
+                continue
+            break
+    if index >= len(parts) or parts[index].startswith("-"):
+        return None
+    return index
+
+
+def command_script(command):
+    parts = split_command(command)
+    index = script_index(parts)
+    return parts[index] if index is not None else ""
+
+
+def _find_script(root, name):
+    found = []
+    scanned = 0
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [item for item in dirnames if item not in _SCRIPT_SKIP and not item.startswith(".")]
+        if len(Path(dirpath).relative_to(root).parts) > 6:
+            dirnames.clear()
+            continue
+        if name in filenames:
+            found.append(Path(dirpath) / name)
+            if len(found) >= 8:
+                break
+        scanned += len(filenames)
+        if scanned > 8000:
+            break
+    if not found:
+        return None
+    found.sort(key=lambda item: (len(item.parts), str(item).lower()))
+    return found[0]
+
+
+def resolve_script(base, token):
+    token = (token or "").strip().strip('"')
+    if not token:
+        return ""
+    if os.path.isabs(token):
+        return os.path.normpath(token)
+    if not base:
+        return os.path.normpath(token)
+    direct = os.path.normpath(os.path.join(base, token))
+    if os.path.isfile(direct):
+        return direct
+    found = _find_script(base, Path(token).name)
+    if found:
+        return os.path.normpath(str(found))
+    return direct
+
+
+def task_script_path(task, node=None, cache=None):
+    token = command_script(task.get("command") or "")
+    if task.get("node_id") and node:
+        base = (task.get("workdir") or "").strip() or (node.get("remote_dir") or "").strip()
+        if not token:
+            return base
+        if token.startswith("/") or re.match(r"^[A-Za-z]:[\\/]", token):
+            return token
+        if not base:
+            return token
+        if base.startswith("/") or ("/" in base and not re.match(r"^[A-Za-z]:", base)):
+            return posixpath.normpath(posixpath.join(base.rstrip("/"), token.replace("\\", "/").lstrip("/")))
+        return os.path.normpath(os.path.join(base, token))
+    base = task_cwd(task)
+    if not token:
+        return base
+    key = (os.path.normcase(os.path.normpath(base)), token)
+    if cache is not None and key in cache:
+        return cache[key]
+    resolved = resolve_script(base, token)
+    if cache is not None:
+        cache[key] = resolved
+    return resolved
+
+
+def prepare_local_command(task):
+    original = task.get("command") or ""
+    base = task_cwd(task)
+    parts = split_command(original)
+    index = script_index(parts)
+    if index is None:
+        return original, base
+    resolved = resolve_script(base, parts[index])
+    if not resolved or not os.path.isfile(resolved):
+        return original, base
+    parts[index] = resolved
+    explicit = (task.get("workdir") or "").strip()
+    cwd = explicit if explicit and os.path.isdir(explicit) else str(Path(resolved).parent)
+    if os.name == "nt":
+        command = subprocess.list2cmdline(parts)
+    else:
+        command = " ".join(shlex.quote(part) for part in parts)
+    return command, cwd
 
 
 def project_cwd(project):
@@ -171,8 +325,8 @@ def launch_task(task_id, trigger="manual", attempt=1):
         node = db.one("SELECT * FROM worker_nodes WHERE id=?", (node_id,))
         if not node:
             raise AppError("指定的工作节点不存在")
-        run_id = create_run(task, trigger, attempt, node_key=node["token"], node_name=node["name"])
-        _enqueue(node, task, run_id)
+        run_id = create_run(task, trigger, attempt, node_key=str(node["id"]), node_name=node["name"])
+        threading.Thread(target=_remote_task, args=(run_id, task_id, attempt), daemon=True).start()
         return run_id
     run_id = create_run(task, trigger, attempt, node_key="local", node_name="本机")
     threading.Thread(target=_local_task, args=(run_id, task_id, attempt), daemon=True).start()
@@ -202,27 +356,76 @@ def _local_task(run_id, task_id, attempt):
     if not task:
         finish_run(run_id, "failed", error="任务已删除")
         return
-    project = db.one("SELECT * FROM projects WHERE id=?", (task["project_id"],)) if task.get("project_id") else None
-    env_id = task.get("env_id") or (project.get("env_id") if project else None)
-    env_row = db.one("SELECT * FROM environments WHERE id=?", (env_id,)) if env_id else None
+    env_row = db.one("SELECT * FROM environments WHERE id=?", (task["env_id"],)) if task.get("env_id") else None
+    command, cwd = prepare_local_command(task)
     status, code, error = execute_command(
         run_id,
-        task["command"],
-        project_cwd(project),
+        command,
+        cwd,
         build_environ(env_row),
         int(task.get("timeout_sec") or 0),
     )
     finish_run(run_id, status, code, error)
-    db.execute("UPDATE tasks SET last_status=?, updated_at=? WHERE id=?", (status, db.now(), task_id))
+    _finish_task_attempt(task, status, error, attempt)
+
+
+def _finish_task_attempt(task, status, error, attempt):
+    db.execute("UPDATE tasks SET last_status=?, updated_at=? WHERE id=?", (status, db.now(), task["id"]))
     retries = int(task.get("retry") or 0)
     will_retry = status == "failed" and attempt <= retries
     if not will_retry and status != "stopped":
         notify.notify_run(task["name"], status, error, "重试" if attempt > 1 else "调度")
     if will_retry:
         try:
-            launch_task(task_id, "retry", attempt + 1)
+            launch_task(task["id"], "retry", attempt + 1)
         except AppError:
             notify.notify_run(task["name"], status, error, "重试")
+
+
+def _remote_task(run_id, task_id, attempt):
+    task = db.one("SELECT * FROM tasks WHERE id=?", (task_id,))
+    node = db.one("SELECT * FROM worker_nodes WHERE id=?", (task.get("node_id"),)) if task else None
+    if not task or not node:
+        finish_run(run_id, "failed", error="任务或节点已删除")
+        return
+    workdir = (task.get("workdir") or "").strip() or (node.get("remote_dir") or "").strip()
+    try:
+        command = remote.with_python(task.get("command") or "", node.get("python_cmd") or "python3")
+    except remote.RemoteError as exc:
+        finish_run(run_id, "failed", error=str(exc))
+        _finish_task_attempt(task, "failed", str(exc), attempt)
+        return
+    script = remote.remote_command(command, workdir, env_map())
+    path = log_file(run_id)
+    db.execute("UPDATE runs SET status=?, started_at=?, log_path=? WHERE id=?", ("running", db.now(), str(path), run_id))
+
+    def register(proc):
+        with _proc_lock:
+            _processes[run_id] = proc
+
+    try:
+        code, output = remote.run_command(node, script, timeout=int(task.get("timeout_sec") or 0), register=register)
+    except remote.RemoteError as exc:
+        output, code = str(exc), 1
+        status, error = "failed", str(exc)
+    else:
+        if run_id in _cancels:
+            status, error = "stopped", "已手动停止"
+        elif code == 0:
+            status, error = "success", ""
+        else:
+            status, error = "failed", f"退出码 {code}"
+    finally:
+        with _proc_lock:
+            _processes.pop(run_id, None)
+        _cancels.discard(run_id)
+    path.write_text(output or "", encoding="utf-8", errors="replace")
+    finish_run(run_id, status, code, error)
+    db.execute(
+        "UPDATE worker_nodes SET status=?, last_seen=? WHERE id=?",
+        ("online" if status == "success" else "offline", db.now(), node["id"]),
+    )
+    _finish_task_attempt(task, status, error, attempt)
 
 
 def execute_command(run_id, command, cwd, environ, timeout_sec):
@@ -322,6 +525,70 @@ def poll_job(token):
             return job
 
 
+def enqueue_syncs(node_id, project_ids):
+    stamp = db.now()
+    ids = []
+    for project_id in project_ids:
+        existing = db.one(
+            "SELECT id FROM node_syncs WHERE node_id=? AND project_id=? AND status IN ('pending','syncing')",
+            (node_id, project_id),
+        )
+        if existing:
+            ids.append(existing["id"])
+            continue
+        sync_id = db.execute(
+            """INSERT INTO node_syncs(node_id, project_id, status, message, created_at, updated_at)
+               VALUES(?,?,?,?,?,?)""",
+            (node_id, project_id, "pending", "", stamp, stamp),
+        )
+        ids.append(sync_id)
+    return ids
+
+
+def take_sync(node_id):
+    missing = db.query(
+        """SELECT s.id FROM node_syncs s
+           LEFT JOIN projects p ON p.id=s.project_id
+           WHERE s.node_id=? AND s.status IN ('pending','syncing') AND p.id IS NULL""",
+        (node_id,),
+    )
+    if missing:
+        stamp = db.now()
+        for row in missing:
+            db.execute(
+                "UPDATE node_syncs SET status='failed', message=?, finished_at=?, updated_at=? WHERE id=?",
+                ("项目已删除", stamp, stamp, row["id"]),
+            )
+    cutoff = (datetime.now() - timedelta(minutes=3)).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+    row = db.one(
+        """SELECT s.id, s.project_id, p.name AS project_name, p.updated_at
+           FROM node_syncs s
+           JOIN projects p ON p.id=s.project_id
+           WHERE s.node_id=? AND (s.status='pending' OR (s.status='syncing' AND s.updated_at<=?))
+           ORDER BY s.id LIMIT 1""",
+        (node_id, cutoff),
+    )
+    if not row:
+        return None
+    db.execute("UPDATE node_syncs SET status='syncing', updated_at=? WHERE id=?", (db.now(), row["id"]))
+    return {
+        "sync_id": row["id"],
+        "project_id": row["project_id"],
+        "project_name": row["project_name"],
+        "updated_at": row["updated_at"] or "",
+    }
+
+
+def finish_sync(node_id, sync_id, status, message):
+    if status not in ("success", "failed"):
+        status = "failed"
+    stamp = db.now()
+    db.execute(
+        "UPDATE node_syncs SET status=?, message=?, finished_at=?, updated_at=? WHERE id=? AND node_id=?",
+        (status, (message or "")[:500], stamp, stamp, int(sync_id), int(node_id)),
+    )
+
+
 def pending_cancels():
     return list(_cancels)
 
@@ -413,11 +680,11 @@ def sync_project(project_id):
     status = "success" if done.returncode == 0 else "failed"
     db.execute(
         "UPDATE projects SET last_sync_at=?, last_sync_status=?, updated_at=? WHERE id=?",
-        (db.now(), message[-1000], db.now(), project_id),
+        (db.now(), message[-1000:], db.now(), project_id),
     )
     if done.returncode != 0:
-        raise AppError(message[-500] or "Git 同步失败")
-    return message[-1000]
+        raise AppError(message[-500:] or "Git 同步失败")
+    return message[-1000:]
 
 
 def _set_workflow_state(run_row_id, states, status=None, error="", result=None):
@@ -590,11 +857,16 @@ def _run_workflow(workflow_run_id, graph, inputs, holder):
 
 
 def _execute_node(node, kwargs, workflow_run_id):
-    project = db.one("SELECT * FROM projects WHERE id=?", (node.get("project_id"),)) if node.get("project_id") else None
     env_row = db.one("SELECT * FROM environments WHERE id=?", (node.get("env_id"),)) if node.get("env_id") else None
-    if not env_row and project and project.get("env_id"):
-        env_row = db.one("SELECT * FROM environments WHERE id=?", (project["env_id"],))
-    cwd = project_cwd(project)
+    cwd = (node.get("workdir") or "").strip()
+    if not cwd and node.get("project_id"):
+        project = db.one("SELECT * FROM projects WHERE id=?", (node.get("project_id"),))
+        if project:
+            if not env_row and project.get("env_id"):
+                env_row = db.one("SELECT * FROM environments WHERE id=?", (project["env_id"],))
+            cwd = project_cwd(project)
+    if not cwd:
+        cwd = library_path() or str(DATA)
     mode = node.get("mode") or "command"
     environ = build_environ(env_row)
     if mode == "function":
@@ -690,14 +962,6 @@ def tick():
                 start_workflow(workflow["id"], "schedule", {})
             except AppError:
                 pass
-        for project in db.query("SELECT * FROM projects WHERE git_url!='' AND git_interval_sec>0"):
-            due = True
-            if project.get("last_sync_at"):
-                due = parse_dt(project["last_sync_at"]) + timedelta(seconds=int(project["git_interval_sec"])) <= current
-            if due and project["id"] not in _syncing:
-                _syncing.add(project["id"])
-                threading.Thread(target=_safe_sync, args=(project["id"],), daemon=True).start()
-                db.execute("UPDATE projects SET last_sync_at=? WHERE id=?", (db.now(), project["id"]))
         global _last_metric
         if time.time() - _last_metric >= 30:
             _last_metric = time.time()

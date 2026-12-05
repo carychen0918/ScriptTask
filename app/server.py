@@ -212,9 +212,6 @@ def _task_values(data, user, existing=None):
     node_id = int(data["node_id"]) if data.get("node_id") else None
     if node_id and not db.one("SELECT id FROM worker_nodes WHERE id=?", (node_id,)):
         raise engine.AppError("工作节点不存在")
-    project_id = int(data["project_id"]) if data.get("project_id") else None
-    if project_id:
-        _must_project(user, project_id)
     env_id = int(data["env_id"]) if data.get("env_id") else None
     if env_id:
         env = db.one("SELECT * FROM environments WHERE id=?", (env_id,))
@@ -226,7 +223,7 @@ def _task_values(data, user, existing=None):
     return {
         "name": name,
         "description": (data.get("description") or "").strip(),
-        "project_id": project_id,
+        "project_id": None,
         "env_id": env_id,
         "command": command,
         "schedule_type": schedule_type,
@@ -240,6 +237,7 @@ def _task_values(data, user, existing=None):
         "max_instances": max_instances,
         "node_id": node_id,
         "next_run_at": next_run,
+        "workdir": (data.get("workdir") or "").strip()[:300],
     }
 
 
@@ -266,6 +264,7 @@ def _clean_graph(graph):
             "script": str(node.get("script") or ""),
             "entry": str(node.get("entry") or "main"),
             "command": str(node.get("command") or ""),
+            "workdir": str(node.get("workdir") or "")[:300],
             "timeout_sec": int(node.get("timeout_sec") or 0),
             "args": args,
         })
@@ -686,21 +685,20 @@ def dashboard(h):
         cached = (time.time(), _hour_plan(tasks))
         Runtime.hour_cache[user["id"]] = cached
     env_names = {row["id"]: row["name"] for row in db.query("SELECT id, name FROM environments")}
-    project_counts, env_counts = {}, {}
+    node_names = {row["id"]: row["name"] for row in db.query("SELECT id, name FROM worker_nodes")}
+    node_counts, env_counts = {}, {}
     for task in tasks:
-        project_name = (projects.get(task.get("project_id")) or {}).get("name") or "未绑定项目"
-        env_name = env_names.get(task.get("env_id")) or "跟随项目"
-        project_counts[project_name] = project_counts.get(project_name, 0) + 1
+        node_name = node_names.get(task.get("node_id"), "本机") if task.get("node_id") else "本机"
+        env_name = env_names.get(task.get("env_id")) or "未指定"
+        node_counts[node_name] = node_counts.get(node_name, 0) + 1
         env_counts[env_name] = env_counts.get(env_name, 0) + 1
     node_items = [{"name": "本机", "host": platform.node() or "localhost", "status": "online", "cpu": stat["cpu"], "mem": stat["mem"], "disk": stat["disk"]}]
-    for node in db.query("SELECT name, host, last_seen, cpu, mem, disk FROM worker_nodes ORDER BY id"):
-        online_node = False
-        if node.get("last_seen"):
-            try:
-                online_node = datetime.now() - engine.parse_dt(node["last_seen"]) < timedelta(seconds=20)
-            except ValueError:
-                online_node = False
-        node_items.append({"name": node.get("name") or "节点", "host": node.get("host") or "", "status": "online" if online_node else "offline", "cpu": node.get("cpu") or 0, "mem": node.get("mem") or 0, "disk": node.get("disk") or 0})
+    for node in db.query("SELECT name, address, host, port, status, last_seen, cpu, mem, disk FROM worker_nodes ORDER BY id"):
+        host = node.get("address") or node.get("host") or ""
+        if node.get("port"):
+            host = f"{host}:{node['port']}" if host else str(node["port"])
+        alive = node.get("status") == "online" or _node_online(node)
+        node_items.append({"name": node.get("name") or "节点", "host": host, "status": "online" if alive else "offline", "cpu": node.get("cpu") or 0, "mem": node.get("mem") or 0, "disk": node.get("disk") or 0})
     h.send_json({
         "ok": True,
         "counts": {
@@ -708,6 +706,7 @@ def dashboard(h):
             "enabled": sum(1 for row in tasks if row["enabled"]),
             "running": db.one("SELECT COUNT(*) AS c FROM runs WHERE status='running'")["c"],
             "projects": len(_projects_for(user)),
+            "nodes": db.one("SELECT COUNT(*) AS c FROM worker_nodes")["c"],
             "envs": len(_envs_for(user)),
             "nodes_online": online,
         },
@@ -721,7 +720,7 @@ def dashboard(h):
         "task_stats": task_stats,
         "hours": cached[1],
         "groups": {
-            "projects": [{"name": name, "count": count} for name, count in sorted(project_counts.items(), key=lambda item: -item[1])],
+            "nodes": [{"name": name, "count": count} for name, count in sorted(node_counts.items(), key=lambda item: -item[1])],
             "envs": [{"name": name, "count": count} for name, count in sorted(env_counts.items(), key=lambda item: -item[1])],
         },
         "nodes": node_items,
@@ -736,7 +735,9 @@ def dashboard(h):
 
 
 def fs_list(h):
-    h.require("projects")
+    user = h.require()
+    if not any(access.can(user, page) for page in ("nodes", "envs", "files")):
+        raise engine.AppError("没有访问权限", 403)
     raw = h.q("path")
     if not raw:
         drives = []
@@ -774,10 +775,20 @@ def cron_preview(h):
     h.send_json({"ok": True, "times": [f"{item:%Y-%m-%d %H:%M} 周{WEEK[item.weekday()]}" for item in times]})
 
 
+def _node_online(row):
+    if not row or not row.get("last_seen"):
+        return False
+    try:
+        return datetime.now() - engine.parse_dt(row["last_seen"]) < timedelta(seconds=20)
+    except ValueError:
+        return False
+
+
 def list_tasks(h):
     h.require("tasks")
     projects = {row["id"]: row for row in db.query("SELECT * FROM projects")}
     envs = {row["id"]: row["name"] for row in db.query("SELECT id, name FROM environments")}
+    nodes = {row["id"]: row for row in db.query("SELECT * FROM worker_nodes")}
     keyword = h.q("q").strip().lower()
     before = h.q("before")
     items = []
@@ -791,6 +802,17 @@ def list_tasks(h):
         row["depends_on"] = db.loads(row.get("depends_on"), [])
         row["project_name"] = (projects.get(row.get("project_id")) or {}).get("name", "")
         row["env_name"] = envs.get(row.get("env_id"), "")
+        node = nodes.get(row.get("node_id")) if row.get("node_id") else None
+        if row.get("node_id") and not node:
+            row["node_name"] = "节点已删除"
+            row["node_status"] = "offline"
+        elif node:
+            row["node_name"] = node["name"]
+            row["node_status"] = "online" if _node_online(node) else "offline"
+        else:
+            row["node_name"] = "本机"
+            row["node_status"] = "online"
+        row["script_path"] = engine.task_script_path(row, node)
         last = db.one("SELECT id, status, started_at, finished_at FROM runs WHERE task_id=? ORDER BY id DESC LIMIT 1", (row["id"],))
         row["last_run_id"] = last["id"] if last else None
         row["last_started_at"] = (last or {}).get("started_at") or ""
@@ -807,27 +829,54 @@ def save_task(h, id=None):
     if existing:
         db.execute(
             """UPDATE tasks SET name=?, description=?, project_id=?, env_id=?, command=?, schedule_type=?, interval_sec=?, cron_expr=?,
-               run_at=?, depends_on=?, enabled=?, timeout_sec=?, retry=?, max_instances=?, node_id=?, next_run_at=?, updated_at=? WHERE id=?""",
+               run_at=?, depends_on=?, enabled=?, timeout_sec=?, retry=?, max_instances=?, node_id=?, next_run_at=?, workdir=?, updated_at=? WHERE id=?""",
             (*values.values(), stamp, existing["id"]),
         )
         task_id = existing["id"]
     else:
         task_id = db.execute(
             """INSERT INTO tasks(name, description, project_id, env_id, command, schedule_type, interval_sec, cron_expr, run_at, depends_on,
-               enabled, timeout_sec, retry, max_instances, node_id, owner_id, next_run_at, last_status, created_at, updated_at)
-               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+               enabled, timeout_sec, retry, max_instances, node_id, owner_id, next_run_at, workdir, last_status, created_at, updated_at)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 values["name"], values["description"], values["project_id"], values["env_id"], values["command"],
                 values["schedule_type"], values["interval_sec"], values["cron_expr"], values["run_at"], values["depends_on"],
                 values["enabled"], values["timeout_sec"], values["retry"], values["max_instances"], values["node_id"],
-                user["id"], values["next_run_at"], "", stamp, stamp,
+                user["id"], values["next_run_at"], values["workdir"], "", stamp, stamp,
             ),
         )
     h.send_json({"ok": True, "id": task_id, "next_run_at": values["next_run_at"]})
 
 
+def _unlink_log(path):
+    if not path:
+        return
+    try:
+        Path(path).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _delete_run_rows(rows):
+    for row in rows:
+        if row.get("status") in ("running", "queued"):
+            try:
+                engine.stop_run(row["id"])
+            except engine.AppError:
+                pass
+        _unlink_log(row.get("log_path"))
+    ids = [row["id"] for row in rows]
+    if not ids:
+        return 0
+    marks = ",".join("?" for _ in ids)
+    db.execute(f"DELETE FROM runs WHERE id IN ({marks})", ids)
+    return len(ids)
+
+
 def delete_task(h, id):
     task = _must_task(h.require("tasks"), id)
+    runs = db.query("SELECT id, log_path, status FROM runs WHERE task_id=?", (task["id"],))
+    _delete_run_rows(runs)
     db.execute("DELETE FROM tasks WHERE id=?", (task["id"],))
     h.send_json({"ok": True})
 
@@ -1306,43 +1355,247 @@ def hook(h, token):
     h.send_json({"ok": True, "workflow_run_id": run_id, "status": saved["status"], "result": db.loads(saved.get("result"), {}), "error": saved.get("error") or ""})
 
 
+def _sync_summaries():
+    rows = db.query(
+        """SELECT s.node_id, s.project_id, s.status, s.message, s.finished_at, s.created_at, p.name AS project_name
+           FROM node_syncs s
+           LEFT JOIN projects p ON p.id=s.project_id
+           WHERE s.id IN (SELECT MAX(id) FROM node_syncs GROUP BY node_id, project_id)
+           ORDER BY s.id DESC"""
+    )
+    grouped = {}
+    for row in rows:
+        grouped.setdefault(row["node_id"], []).append({
+            "project_id": row["project_id"],
+            "project_name": row["project_name"] or "已删除",
+            "status": row["status"],
+            "message": row["message"] or "",
+            "finished_at": row["finished_at"] or "",
+            "created_at": row["created_at"] or "",
+        })
+    return grouped
+
+
+def _node_fields(data, existing=None):
+    name = (data.get("name") or "").strip()
+    if not name:
+        raise engine.AppError("请填写节点名称")
+    if len(name) > 80:
+        raise engine.AppError("节点名称过长")
+    address = (data.get("address") or data.get("host") or "").strip()[:200]
+    if not address:
+        raise engine.AppError("请填写节点地址")
+    try:
+        port = int(data.get("port") or 22)
+    except (TypeError, ValueError):
+        raise engine.AppError("端口不正确")
+    if not 1 <= port <= 65535:
+        raise engine.AppError("端口需要在 1 到 65535 之间")
+    username = (data.get("username") or "").strip()[:80]
+    if not username:
+        raise engine.AppError("请填写账号")
+    password = _merge_secret(data.get("password"), (existing or {}).get("password"))
+    if not password:
+        raise engine.AppError("请填写密码")
+    remote_dir = (data.get("remote_dir") or "").strip()[:300]
+    from app import remote
+    try:
+        python_cmd = remote.clean_python_cmd(data.get("python_cmd") or "python3")
+    except remote.RemoteError as exc:
+        raise engine.AppError(str(exc)) from exc
+    remark = (data.get("remark") or "").strip()[:500]
+    same = db.one("SELECT id FROM worker_nodes WHERE name=? AND id!=?", (name, int((existing or {}).get("id") or 0)))
+    if same:
+        raise engine.AppError("已有同名节点")
+    return {
+        "name": name,
+        "address": address,
+        "port": port,
+        "username": username,
+        "password": password,
+        "remote_dir": remote_dir,
+        "python_cmd": python_cmd,
+        "remark": remark,
+    }
+
+
+def _public_node(row):
+    item = dict(row)
+    item.pop("password", None)
+    item.pop("token", None)
+    item["has_password"] = bool(row.get("password"))
+    item["port"] = int(row.get("port") or 22)
+    item["address"] = row.get("address") or ""
+    item["username"] = row.get("username") or ""
+    item["remote_dir"] = row.get("remote_dir") or ""
+    item["python_cmd"] = row.get("python_cmd") or "python3"
+    item["remark"] = row.get("remark") or ""
+    item["file_sync_at"] = row.get("file_sync_at") or ""
+    item["file_sync_status"] = row.get("file_sync_status") or ""
+    item["local"] = False
+    if _node_online(row):
+        item["status"] = "online"
+    elif item.get("status") not in ("online", "offline"):
+        item["status"] = "offline"
+    return item
+
+
 def list_nodes(h):
     h.require("nodes")
     stat = system.snapshot(DATA)
-    local = {"id": 0, "name": "本机", "platform": os.name, "host": "localhost", "status": "online", "cpu": stat["cpu"], "mem": stat["mem"], "disk": stat["disk"], "last_seen": db.now(), "token": "", "local": True}
+    local = {
+        "id": 0,
+        "name": "本机",
+        "platform": os.name,
+        "host": "localhost",
+        "address": "",
+        "port": 0,
+        "username": "",
+        "remote_dir": "",
+        "python_cmd": "",
+        "remark": "未指定节点的任务在这里执行",
+        "status": "online",
+        "cpu": stat["cpu"],
+        "mem": stat["mem"],
+        "disk": stat["disk"],
+        "last_seen": db.now(),
+        "has_password": False,
+        "file_sync_at": "",
+        "file_sync_status": "",
+        "local": True,
+    }
     items = [local]
     for row in db.query("SELECT * FROM worker_nodes ORDER BY id"):
-        online = False
-        if row.get("last_seen"):
-            try:
-                online = datetime.now() - engine.parse_dt(row["last_seen"]) < timedelta(seconds=20)
-            except ValueError:
-                online = False
-        row["status"] = "online" if online else "offline"
-        row["local"] = False
-        items.append(row)
+        items.append(_public_node(row))
     h.send_json({"ok": True, "items": items})
 
 
 def create_node(h):
     h.require("nodes")
     import secrets
-    name = (h.json_body().get("name") or "").strip()
-    if not name:
-        raise engine.AppError("请填写节点名称")
+    fields = _node_fields(h.json_body())
     token = secrets.token_hex(16)
     node_id = db.execute(
-        "INSERT INTO worker_nodes(name, token, status, meta, created_at) VALUES(?,?,?,?,?)",
-        (name, token, "offline", "{}", db.now()),
+        """INSERT INTO worker_nodes(name, token, address, port, username, password, remote_dir, python_cmd, remark, status, meta, created_at)
+           VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (fields["name"], token, fields["address"], fields["port"], fields["username"], fields["password"], fields["remote_dir"], fields["python_cmd"], fields["remark"], "offline", "{}", db.now()),
     )
-    h.send_json({"ok": True, "id": node_id, "token": token})
+    h.send_json({"ok": True, "id": node_id, "name": fields["name"]})
+
+
+def update_node(h, id):
+    h.require("nodes")
+    row = db.one("SELECT * FROM worker_nodes WHERE id=?", (int(id),))
+    if not row:
+        raise engine.AppError("节点不存在", 404)
+    fields = _node_fields(h.json_body(), row)
+    db.execute(
+        "UPDATE worker_nodes SET name=?, address=?, port=?, username=?, password=?, remote_dir=?, python_cmd=?, remark=? WHERE id=?",
+        (fields["name"], fields["address"], fields["port"], fields["username"], fields["password"], fields["remote_dir"], fields["python_cmd"], fields["remark"], row["id"]),
+    )
+    h.send_json({"ok": True, "id": row["id"]})
+
+
+def test_node(h, id):
+    h.require("nodes")
+    row = db.one("SELECT * FROM worker_nodes WHERE id=?", (int(id),))
+    if not row:
+        raise engine.AppError("节点不存在", 404)
+    from app import remote
+    try:
+        code, output = remote.run_command(row, "echo scripttask-ok", timeout=20)
+    except remote.RemoteError as exc:
+        db.execute("UPDATE worker_nodes SET status='offline', last_seen=? WHERE id=?", (db.now(), row["id"]))
+        raise engine.AppError(str(exc)) from exc
+    if code != 0 or "scripttask-ok" not in output:
+        db.execute("UPDATE worker_nodes SET status='offline', last_seen=? WHERE id=?", (db.now(), row["id"]))
+        raise engine.AppError((output or "连接失败")[-300:])
+    db.execute("UPDATE worker_nodes SET status='online', last_seen=? WHERE id=?", (db.now(), row["id"]))
+    h.send_json({"ok": True})
+
+
+def install_node_wheels(h, id):
+    h.require("nodes")
+    row = db.one("SELECT * FROM worker_nodes WHERE id=?", (int(id),))
+    if not row:
+        raise engine.AppError("节点不存在", 404)
+    path = (h.json_body().get("path") or "").strip()
+    root = Path(path)
+    if not path or not root.is_dir():
+        raise engine.AppError("请选择已经存在的目录")
+    from app import remote
+    try:
+        python_cmd = remote.clean_python_cmd(row.get("python_cmd") or "python3")
+        wheels = remote.wheel_files(root)
+    except remote.RemoteError as exc:
+        raise engine.AppError(str(exc)) from exc
+    if not wheels:
+        raise engine.AppError("这个目录里没有 whl 文件")
+    stamp = db.now()
+    job_id = db.execute(
+        "INSERT INTO jobs(kind, ref_id, status, log, created_at, updated_at) VALUES(?,?,?,?,?,?)",
+        ("wheels", row["id"], "running", "", stamp, stamp),
+    )
+    preview = "\n".join(item.name for item in wheels[:80])
+    if len(wheels) > 80:
+        preview += "\n…"
+
+    def work():
+        try:
+            engine.append_job_log(job_id, f"节点：{row['name']}\nPython：{python_cmd}\n目录：{root}\n共 {len(wheels)} 个 whl\n{preview}\n\n")
+            code, output = remote.install_wheels(row, root, python_cmd)
+            engine.append_job_log(job_id, (output or "") + f"\n退出码 {code}\n")
+            db.execute("UPDATE jobs SET status=?, updated_at=? WHERE id=?", ("success" if code == 0 else "failed", db.now(), job_id))
+            db.execute("UPDATE worker_nodes SET status='online', last_seen=? WHERE id=?", (db.now(), row["id"]))
+        except Exception as exc:  # noqa: BLE001
+            engine.append_job_log(job_id, f"\n{exc}\n")
+            db.execute("UPDATE jobs SET status=?, updated_at=? WHERE id=?", ("failed", db.now(), job_id))
+            db.execute("UPDATE worker_nodes SET status='offline', last_seen=? WHERE id=?", (db.now(), row["id"]))
+
+    threading.Thread(target=work, daemon=True).start()
+    h.send_json({"ok": True, "job_id": job_id, "count": len(wheels), "python": python_cmd})
+
+
+def node_packages(h, id):
+    h.require("nodes")
+    row = db.one("SELECT * FROM worker_nodes WHERE id=?", (int(id),))
+    if not row:
+        raise engine.AppError("节点不存在", 404)
+    from app import remote
+    try:
+        python_cmd = remote.clean_python_cmd(row.get("python_cmd") or "python3")
+        code, output = remote.run_command(row, f"{remote.sh_quote(python_cmd)} -m pip list --disable-pip-version-check", timeout=60)
+    except remote.RemoteError as exc:
+        db.execute("UPDATE worker_nodes SET status='offline', last_seen=? WHERE id=?", (db.now(), row["id"]))
+        raise engine.AppError(str(exc)) from exc
+    if code != 0:
+        raise engine.AppError((output or "无法列出插件")[-800:])
+    db.execute("UPDATE worker_nodes SET status='online', last_seen=? WHERE id=?", (db.now(), row["id"]))
+    h.send_json({"ok": True, "python": python_cmd, "output": output[-20000:]})
 
 
 def delete_node(h, id):
     h.require("nodes")
     db.execute("UPDATE tasks SET node_id=NULL WHERE node_id=?", (int(id),))
+    db.execute("DELETE FROM node_syncs WHERE node_id=?", (int(id),))
     db.execute("DELETE FROM worker_nodes WHERE id=?", (int(id),))
     h.send_json({"ok": True})
+
+
+def sync_node(h, id):
+    user = h.require("nodes")
+    node = db.one("SELECT * FROM worker_nodes WHERE id=?", (int(id),))
+    if not node:
+        raise engine.AppError("节点不存在", 404)
+    requested = h.json_body().get("project_ids")
+    if requested:
+        projects = [_must_project(user, item) for item in requested]
+    else:
+        projects = _projects_for(user)
+    if not projects:
+        raise engine.AppError("没有可同步的项目")
+    ids = engine.enqueue_syncs(node["id"], [row["id"] for row in projects])
+    h.send_json({"ok": True, "count": len(ids)})
 
 
 def _agent_node(token):
@@ -1357,8 +1610,8 @@ def agent_heartbeat(h):
     row = _agent_node(data.get("token") or "")
     if not data.get("quiet"):
         db.execute(
-            "UPDATE worker_nodes SET name=COALESCE(NULLIF(?, ''), name), platform=?, host=?, status='online', last_seen=?, cpu=?, mem=?, disk=? WHERE id=?",
-            (data.get("name") or "", data.get("platform") or "", data.get("host") or "", db.now(), float(data.get("cpu") or 0), float(data.get("mem") or 0), float(data.get("disk") or 0), row["id"]),
+            "UPDATE worker_nodes SET platform=?, host=?, status='online', last_seen=?, cpu=?, mem=?, disk=? WHERE id=?",
+            (data.get("platform") or "", data.get("host") or "", db.now(), float(data.get("cpu") or 0), float(data.get("mem") or 0), float(data.get("disk") or 0), row["id"]),
         )
     else:
         db.execute("UPDATE worker_nodes SET status='online', last_seen=? WHERE id=?", (db.now(), row["id"]))
@@ -1369,10 +1622,20 @@ def agent_poll(h):
     data = h.json_body()
     row = _agent_node(data.get("token") or "")
     db.execute("UPDATE worker_nodes SET status='online', last_seen=? WHERE id=?", (db.now(), row["id"]))
-    job = engine.poll_job(row["token"])
-    if job:
-        db.execute("UPDATE runs SET status='running', started_at=COALESCE(started_at, ?) WHERE id=?", (db.now(), job["run_id"]))
-    h.send_json({"ok": True, "job": job})
+    sync = engine.take_sync(row["id"])
+    job = None
+    if not sync:
+        job = engine.poll_job(row["token"])
+        if job:
+            db.execute("UPDATE runs SET status='running', started_at=COALESCE(started_at, ?) WHERE id=?", (db.now(), job["run_id"]))
+    h.send_json({"ok": True, "job": job, "sync": sync})
+
+
+def agent_sync(h):
+    data = h.json_body()
+    row = _agent_node(data.get("token") or "")
+    engine.finish_sync(row["id"], int(data.get("sync_id") or 0), data.get("status") or "failed", data.get("message") or "")
+    h.send_json({"ok": True})
 
 
 def agent_result(h):
@@ -1410,10 +1673,10 @@ def list_runs(h):
     except ValueError:
         page = 1
     try:
-        page_size = int(h.q("page_size") or 20)
+        page_size = int(h.q("page_size") or 10)
     except ValueError:
-        page_size = 20
-    page_size = min(100, max(10, page_size))
+        page_size = 10
+    page_size = min(100, max(1, page_size))
 
     projects = {row["id"]: row for row in db.query("SELECT * FROM projects")}
     task_rows = db.query("SELECT id, name, owner_id, project_id FROM tasks ORDER BY name COLLATE NOCASE, id DESC")
@@ -1426,7 +1689,12 @@ def list_runs(h):
     if status:
         where.append("r.status=?")
         args.append(status)
-    if task_id:
+    task_q = (h.q("q") or "").strip()
+    if task_q:
+        escaped = task_q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        where.append("t.name LIKE ? ESCAPE '\\'")
+        args.append(f"%{escaped}%")
+    elif task_id:
         try:
             task_id_int = int(task_id)
         except ValueError:
@@ -1436,7 +1704,7 @@ def list_runs(h):
             return
         where.append("r.task_id=?")
         args.append(task_id_int)
-    elif h.user["role"] != "admin":
+    if h.user["role"] != "admin" and not task_id:
         if visible_ids:
             placeholders = ",".join("?" for _ in visible_ids)
             where.append(f"(r.task_id IN ({placeholders}) OR r.workflow_id IS NOT NULL)")
@@ -1451,7 +1719,12 @@ def list_runs(h):
         args.append(time_to)
 
     where_sql = " AND ".join(where)
-    total = db.one(f"SELECT COUNT(*) AS c FROM runs r WHERE {where_sql}", args)["c"]
+    total = db.one(
+        f"""SELECT COUNT(*) AS c FROM runs r
+            LEFT JOIN tasks t ON t.id=r.task_id
+            WHERE {where_sql}""",
+        args,
+    )["c"]
     offset = (page - 1) * page_size
     if offset >= total and total > 0:
         page = max(1, (total + page_size - 1) // page_size)
@@ -1462,7 +1735,7 @@ def list_runs(h):
             LEFT JOIN tasks t ON t.id=r.task_id
             LEFT JOIN workflows w ON w.id=r.workflow_id
             WHERE {where_sql}
-            ORDER BY r.id DESC
+            ORDER BY COALESCE(r.started_at, r.created_at) DESC, r.id DESC
             LIMIT ? OFFSET ?""",
         args + [page_size, offset],
     )
@@ -1505,6 +1778,44 @@ def stop_run(h, id):
     h.send_json({"ok": True})
 
 
+def delete_runs(h):
+    h.require("logs")
+    data = h.json_body()
+    raw = data.get("ids") if isinstance(data, dict) else None
+    if not isinstance(raw, list) or not raw:
+        raise engine.AppError("请选择要删除的记录")
+    if len(raw) > 100:
+        raise engine.AppError("一次最多删除 100 条")
+    ids = []
+    for item in raw:
+        try:
+            ids.append(int(item))
+        except (TypeError, ValueError):
+            raise engine.AppError("记录编号不正确")
+    marks = ",".join("?" for _ in ids)
+    rows = db.query(
+        f"""SELECT r.id, r.log_path, r.status, r.task_id, r.workflow_id, t.owner_id, t.project_id
+            FROM runs r LEFT JOIN tasks t ON t.id=r.task_id
+            WHERE r.id IN ({marks})""",
+        ids,
+    )
+    projects = {row["id"]: row for row in db.query("SELECT * FROM projects")}
+    allowed = []
+    for row in rows:
+        if h.user["role"] == "admin":
+            allowed.append(row)
+            continue
+        if row.get("task_id") and access.task_visible(h.user, row, projects):
+            allowed.append(row)
+            continue
+        if row.get("workflow_id") and not row.get("task_id"):
+            allowed.append(row)
+    if not allowed:
+        raise engine.AppError("没有可删除的记录", 404)
+    count = _delete_run_rows(allowed)
+    h.send_json({"ok": True, "count": count})
+
+
 def list_vars(h):
     h.require("vars")
     items = []
@@ -1541,6 +1852,262 @@ def delete_var(h, id):
     h.require("vars")
     db.execute("DELETE FROM env_vars WHERE id=?", (int(id),))
     h.send_json({"ok": True})
+
+
+def _library_row(id):
+    row = db.one("SELECT * FROM file_libraries WHERE id=?", (int(id),))
+    if not row:
+        raise engine.AppError("资源库不存在", 404)
+    return row
+
+
+def _library_root(row):
+    root = Path(row["path"]).expanduser()
+    if not root.is_dir():
+        raise engine.AppError("资源库目录不存在")
+    return root.resolve()
+
+
+def _library_target(root, rel):
+    text = str(rel or "").replace("\\", "/").strip().strip("/")
+    if not text or text.startswith("/") or ".." in Path(text).parts:
+        raise engine.AppError("路径不正确")
+    target = (root / text).resolve()
+    if not system.inside(root, target):
+        raise engine.AppError("路径越出了资源库")
+    return target, Path(text).as_posix()
+
+
+def _walk_library(root, limit=5000):
+    items = []
+    truncated = False
+    root = Path(root)
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames.sort(key=str.lower)
+        filenames.sort(key=str.lower)
+        current = Path(dirpath)
+        rel_dir = current.relative_to(root).as_posix()
+        if rel_dir not in {"", "."}:
+            items.append({"path": rel_dir, "type": "dir", "size": 0})
+        for name in filenames:
+            file = current / name
+            try:
+                size = file.stat().st_size
+            except OSError:
+                continue
+            items.append({"path": file.relative_to(root).as_posix(), "type": "file", "size": size})
+            if len(items) >= limit:
+                return items, True
+        if len(items) >= limit:
+            truncated = True
+            break
+    return items, truncated
+
+
+def _library_fields(data, existing=None):
+    name = (data.get("name") or "").strip()
+    path = (data.get("path") or "").strip()
+    if not name:
+        raise engine.AppError("请填写资源库名称")
+    if len(name) > 80:
+        raise engine.AppError("资源库名称过长")
+    if not path or not Path(path).is_dir():
+        raise engine.AppError("请选择已经存在的目录")
+    path = str(Path(path).expanduser().resolve())
+    same_name = db.one("SELECT id FROM file_libraries WHERE name=? AND id!=?", (name, int((existing or {}).get("id") or 0)))
+    if same_name:
+        raise engine.AppError("已有同名资源库")
+    same_path = db.one("SELECT id FROM file_libraries WHERE path=? AND id!=?", (path, int((existing or {}).get("id") or 0)))
+    if same_path:
+        raise engine.AppError("这个目录已经是一个资源库")
+    return name, path
+
+
+def library_preview(h):
+    h.require("files")
+    path = (h.q("path") or "").strip()
+    if not path or not Path(path).is_dir():
+        raise engine.AppError("请选择已经存在的目录")
+    items, truncated = _walk_library(Path(path), limit=400)
+    h.send_json({"ok": True, "path": str(Path(path)), "items": items, "truncated": truncated})
+
+
+def list_libraries(h):
+    h.require("files")
+    h.send_json({"ok": True, "items": db.query("SELECT * FROM file_libraries ORDER BY id DESC")})
+
+
+def create_library(h):
+    h.require("files")
+    name, path = _library_fields(h.json_body())
+    stamp = db.now()
+    lib_id = db.execute(
+        "INSERT INTO file_libraries(name, path, last_sync_status, created_at, updated_at) VALUES(?,?,?,?,?)",
+        (name, path, "", stamp, stamp),
+    )
+    h.send_json({"ok": True, "id": lib_id})
+
+
+def update_library(h, id):
+    h.require("files")
+    row = _library_row(id)
+    name, path = _library_fields(h.json_body(), row)
+    db.execute("UPDATE file_libraries SET name=?, path=?, updated_at=? WHERE id=?", (name, path, db.now(), row["id"]))
+    h.send_json({"ok": True})
+
+
+def delete_library(h, id):
+    h.require("files")
+    _library_row(id)
+    db.execute("DELETE FROM file_libraries WHERE id=?", (int(id),))
+    h.send_json({"ok": True})
+
+
+def library_tree(h, id):
+    h.require("files")
+    row = _library_row(id)
+    root = _library_root(row)
+    items, truncated = _walk_library(root)
+    h.send_json({"ok": True, "library": row, "items": items, "truncated": truncated})
+
+
+def library_file(h, id):
+    h.require("files")
+    row = _library_row(id)
+    root = _library_root(row)
+    target, rel = _library_target(root, h.q("path"))
+    if not target.is_file():
+        raise engine.AppError("文件不存在", 404)
+    try:
+        size = target.stat().st_size
+    except OSError as exc:
+        raise engine.AppError("无法读取文件") from exc
+    if size > 2_000_000:
+        raise engine.AppError("文件超过 2MB，不能在线编辑")
+    data = target.read_bytes()
+    if b"\x00" in data[:8192]:
+        raise engine.AppError("这是二进制文件，不能在线编辑")
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise engine.AppError("这个文件不是 UTF-8 文本，不能在线编辑") from exc
+    h.send_json({"ok": True, "path": rel, "content": text})
+
+
+def save_library_file(h, id):
+    h.require("files")
+    row = _library_row(id)
+    root = _library_root(row)
+    body = h.json_body()
+    target, rel = _library_target(root, body.get("path"))
+    if target.exists() and target.is_dir():
+        raise engine.AppError("这是文件夹，不能按文件保存")
+    content = body.get("content")
+    if content is None:
+        content = ""
+    if not isinstance(content, str):
+        raise engine.AppError("文件内容不正确")
+    if len(content.encode("utf-8")) > 2_000_000:
+        raise engine.AppError("文件超过 2MB，不能在线保存")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(content, encoding="utf-8", newline="\n")
+    db.execute("UPDATE file_libraries SET updated_at=? WHERE id=?", (db.now(), row["id"]))
+    h.send_json({"ok": True, "path": rel})
+
+
+def library_folder(h, id):
+    h.require("files")
+    row = _library_row(id)
+    root = _library_root(row)
+    target, rel = _library_target(root, h.json_body().get("path"))
+    if target.exists() and not target.is_dir():
+        raise engine.AppError("同名文件已存在")
+    target.mkdir(parents=True, exist_ok=True)
+    db.execute("UPDATE file_libraries SET updated_at=? WHERE id=?", (db.now(), row["id"]))
+    h.send_json({"ok": True, "path": rel})
+
+
+def delete_library_entry(h, id):
+    h.require("files")
+    row = _library_row(id)
+    root = _library_root(row)
+    target, _rel = _library_target(root, h.q("path"))
+    if target == root:
+        raise engine.AppError("不能删除资源库根目录")
+    if target.is_dir():
+        shutil.rmtree(target)
+    elif target.is_file():
+        target.unlink()
+    else:
+        raise engine.AppError("文件不存在", 404)
+    db.execute("UPDATE file_libraries SET updated_at=? WHERE id=?", (db.now(), row["id"]))
+    h.send_json({"ok": True})
+
+
+def sync_library_nodes(h, id):
+    h.require("files")
+    row = _library_row(id)
+    root = _library_root(row)
+    raw_ids = h.json_body().get("node_ids") or []
+    if not isinstance(raw_ids, list) or not raw_ids:
+        raise engine.AppError("请至少选择一个节点")
+    nodes = []
+    for item in raw_ids:
+        try:
+            node_id = int(item)
+        except (TypeError, ValueError):
+            raise engine.AppError("节点不正确")
+        node = db.one("SELECT * FROM worker_nodes WHERE id=?", (node_id,))
+        if not node:
+            raise engine.AppError("节点不存在", 404)
+        nodes.append(node)
+    stamp = db.now()
+    job_id = db.execute(
+        "INSERT INTO jobs(kind, ref_id, status, log, created_at, updated_at) VALUES(?,?,?,?,?,?)",
+        ("library-sync", row["id"], "running", "", stamp, stamp),
+    )
+    lib_id = row["id"]
+    lib_name = row["name"]
+
+    def work():
+        from app import remote
+        ok = 0
+        notes = []
+        try:
+            engine.append_job_log(job_id, f"资源库：{lib_name}\n目录：{root}\n同步全部文件到 {len(nodes)} 个节点\n\n")
+            for node in nodes:
+                engine.append_job_log(job_id, f"—— {node['name']} ——\n")
+                try:
+                    remote.sync_dir(node, root, node.get("remote_dir") or "")
+                    ok += 1
+                    notes.append(f"{node['name']} 已同步")
+                    engine.append_job_log(job_id, "已同步\n")
+                    db.execute(
+                        "UPDATE worker_nodes SET file_sync_status=?, file_sync_at=?, status='online', last_seen=? WHERE id=?",
+                        (f"{lib_name} 已同步", db.now(), db.now(), node["id"]),
+                    )
+                except remote.RemoteError as exc:
+                    message = str(exc)[:300]
+                    notes.append(f"{node['name']} 失败")
+                    engine.append_job_log(job_id, message + "\n")
+                    db.execute(
+                        "UPDATE worker_nodes SET file_sync_status=?, file_sync_at=?, status='offline', last_seen=? WHERE id=?",
+                        (message, db.now(), db.now(), node["id"]),
+                    )
+            status = "success" if ok == len(nodes) else "failed"
+            summary = "；".join(notes)[:500]
+            engine.append_job_log(job_id, f"\n完成 {ok}/{len(nodes)}\n")
+            db.execute("UPDATE jobs SET status=?, updated_at=? WHERE id=?", (status, db.now(), job_id))
+            db.execute(
+                "UPDATE file_libraries SET last_sync_at=?, last_sync_status=?, updated_at=? WHERE id=?",
+                (db.now(), summary, db.now(), lib_id),
+            )
+        except Exception as exc:  # noqa: BLE001
+            engine.append_job_log(job_id, f"\n{exc}\n")
+            db.execute("UPDATE jobs SET status=?, updated_at=? WHERE id=?", ("failed", db.now(), job_id))
+
+    threading.Thread(target=work, daemon=True).start()
+    h.send_json({"ok": True, "job_id": job_id})
 
 
 def list_vault(h):
@@ -1796,18 +2363,6 @@ ROUTES = [
     ("DELETE", re.compile(r"^/api/tasks/(?P<id>\d+)$"), delete_task),
     ("POST", re.compile(r"^/api/tasks/(?P<id>\d+)/run$"), run_task),
     ("POST", re.compile(r"^/api/tasks/(?P<id>\d+)/toggle$"), toggle_task),
-    ("GET", re.compile(r"^/api/projects$"), list_projects),
-    ("POST", re.compile(r"^/api/projects$"), create_project),
-    ("POST", re.compile(r"^/api/projects/upload$"), upload_project),
-    ("PUT", re.compile(r"^/api/projects/(?P<id>\d+)$"), update_project),
-    ("DELETE", re.compile(r"^/api/projects/(?P<id>\d+)$"), delete_project),
-    ("POST", re.compile(r"^/api/projects/(?P<id>\d+)/sync$"), sync_project),
-    ("POST", re.compile(r"^/api/projects/(?P<id>\d+)/upload$"), upload_project),
-    ("GET", re.compile(r"^/api/projects/(?P<id>\d+)/tree$"), project_tree),
-    ("GET", re.compile(r"^/api/projects/(?P<id>\d+)/file$"), read_file),
-    ("PUT", re.compile(r"^/api/projects/(?P<id>\d+)/file$"), write_file),
-    ("DELETE", re.compile(r"^/api/projects/(?P<id>\d+)/file$"), delete_file),
-    ("GET", re.compile(r"^/api/projects/(?P<id>\d+)/search$"), search_project),
     ("GET", re.compile(r"^/api/envs$"), list_envs),
     ("POST", re.compile(r"^/api/envs$"), create_env),
     ("DELETE", re.compile(r"^/api/envs/(?P<id>\d+)$"), delete_env),
@@ -1825,18 +2380,35 @@ ROUTES = [
     ("POST", re.compile(r"^/api/hooks/(?P<token>[A-Fa-f0-9]+)$"), hook),
     ("GET", re.compile(r"^/api/nodes$"), list_nodes),
     ("POST", re.compile(r"^/api/nodes$"), create_node),
+    ("PUT", re.compile(r"^/api/nodes/(?P<id>\d+)$"), update_node),
     ("DELETE", re.compile(r"^/api/nodes/(?P<id>\d+)$"), delete_node),
+    ("POST", re.compile(r"^/api/nodes/(?P<id>\d+)/test$"), test_node),
+    ("POST", re.compile(r"^/api/nodes/(?P<id>\d+)/wheels$"), install_node_wheels),
+    ("GET", re.compile(r"^/api/nodes/(?P<id>\d+)/packages$"), node_packages),
     ("POST", re.compile(r"^/api/agent/heartbeat$"), agent_heartbeat),
     ("POST", re.compile(r"^/api/agent/poll$"), agent_poll),
+    ("POST", re.compile(r"^/api/agent/sync$"), agent_sync),
     ("POST", re.compile(r"^/api/agent/result$"), agent_result),
     ("GET", re.compile(r"^/api/agent/bundle/(?P<id>\d+)$"), agent_bundle),
     ("GET", re.compile(r"^/api/runs$"), list_runs),
+    ("POST", re.compile(r"^/api/runs/delete$"), delete_runs),
     ("GET", re.compile(r"^/api/runs/(?P<id>\d+)$"), get_run),
     ("GET", re.compile(r"^/api/runs/(?P<id>\d+)/log$"), run_log),
     ("POST", re.compile(r"^/api/runs/(?P<id>\d+)/stop$"), stop_run),
     ("GET", re.compile(r"^/api/vars$"), list_vars),
     ("POST", re.compile(r"^/api/vars$"), save_var),
     ("DELETE", re.compile(r"^/api/vars/(?P<id>\d+)$"), delete_var),
+    ("GET", re.compile(r"^/api/library-preview$"), library_preview),
+    ("GET", re.compile(r"^/api/libraries$"), list_libraries),
+    ("POST", re.compile(r"^/api/libraries$"), create_library),
+    ("PUT", re.compile(r"^/api/libraries/(?P<id>\d+)$"), update_library),
+    ("DELETE", re.compile(r"^/api/libraries/(?P<id>\d+)$"), delete_library),
+    ("GET", re.compile(r"^/api/libraries/(?P<id>\d+)/tree$"), library_tree),
+    ("GET", re.compile(r"^/api/libraries/(?P<id>\d+)/file$"), library_file),
+    ("PUT", re.compile(r"^/api/libraries/(?P<id>\d+)/file$"), save_library_file),
+    ("POST", re.compile(r"^/api/libraries/(?P<id>\d+)/folder$"), library_folder),
+    ("DELETE", re.compile(r"^/api/libraries/(?P<id>\d+)/entry$"), delete_library_entry),
+    ("POST", re.compile(r"^/api/libraries/(?P<id>\d+)/sync$"), sync_library_nodes),
     ("GET", re.compile(r"^/api/vault$"), list_vault),
     ("POST", re.compile(r"^/api/vault$"), upload_vault),
     ("GET", re.compile(r"^/api/vault/(?P<id>\d+)/download$"), download_vault),

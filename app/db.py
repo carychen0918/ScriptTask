@@ -15,12 +15,11 @@ _conn = None
 PAGES = [
     ("dashboard", "总览"),
     ("tasks", "任务"),
-    ("projects", "项目"),
     ("envs", "环境"),
     ("workflows", "流程"),
     ("nodes", "节点"),
     ("logs", "记录"),
-    ("files", "文件库"),
+    ("files", "文件资源库"),
     ("vars", "变量"),
     ("notify", "通知"),
     ("users", "用户"),
@@ -165,6 +164,7 @@ def init_db():
                 project_id INTEGER,
                 env_id INTEGER,
                 command TEXT NOT NULL,
+                workdir TEXT DEFAULT '',
                 schedule_type TEXT NOT NULL DEFAULT 'manual',
                 interval_sec INTEGER DEFAULT 0,
                 cron_expr TEXT DEFAULT '',
@@ -236,6 +236,15 @@ def init_db():
                 token TEXT NOT NULL UNIQUE,
                 platform TEXT DEFAULT '',
                 host TEXT DEFAULT '',
+                address TEXT DEFAULT '',
+                port INTEGER DEFAULT 22,
+                username TEXT DEFAULT '',
+                password TEXT DEFAULT '',
+                remote_dir TEXT DEFAULT '',
+                python_cmd TEXT DEFAULT 'python3',
+                remark TEXT DEFAULT '',
+                file_sync_at TEXT,
+                file_sync_status TEXT DEFAULT '',
                 status TEXT DEFAULT 'offline',
                 last_seen TEXT,
                 cpu REAL DEFAULT 0,
@@ -243,6 +252,16 @@ def init_db():
                 disk REAL DEFAULT 0,
                 meta TEXT DEFAULT '{}',
                 created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS node_syncs (
+                id INTEGER PRIMARY KEY,
+                node_id INTEGER NOT NULL,
+                project_id INTEGER NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                message TEXT DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                finished_at TEXT
             );
             CREATE TABLE IF NOT EXISTS env_vars (
                 id INTEGER PRIMARY KEY,
@@ -254,6 +273,15 @@ def init_db():
             CREATE TABLE IF NOT EXISTS settings (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS file_libraries (
+                id INTEGER PRIMARY KEY,
+                name TEXT NOT NULL,
+                path TEXT NOT NULL,
+                last_sync_at TEXT,
+                last_sync_status TEXT DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS vault_files (
                 id INTEGER PRIMARY KEY,
@@ -282,10 +310,66 @@ def init_db():
             CREATE INDEX IF NOT EXISTS idx_runs_task ON runs(task_id, id);
             CREATE INDEX IF NOT EXISTS idx_runs_created ON runs(created_at);
             CREATE INDEX IF NOT EXISTS idx_tasks_next ON tasks(enabled, next_run_at);
+            CREATE INDEX IF NOT EXISTS idx_node_syncs ON node_syncs(node_id, status, id);
             """
         )
+        _migrate(con)
         con.commit()
     seed()
+
+
+def _add_column(con, table, name, decl):
+    cols = {row[1] for row in con.execute(f"PRAGMA table_info({table})")}
+    if name not in cols:
+        con.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
+
+
+def _migrate(con):
+    _add_column(con, "worker_nodes", "address", "TEXT DEFAULT ''")
+    _add_column(con, "worker_nodes", "remark", "TEXT DEFAULT ''")
+    _add_column(con, "worker_nodes", "port", "INTEGER DEFAULT 22")
+    _add_column(con, "worker_nodes", "username", "TEXT DEFAULT ''")
+    _add_column(con, "worker_nodes", "password", "TEXT DEFAULT ''")
+    _add_column(con, "worker_nodes", "remote_dir", "TEXT DEFAULT ''")
+    _add_column(con, "worker_nodes", "python_cmd", "TEXT DEFAULT 'python3'")
+    _add_column(con, "worker_nodes", "file_sync_at", "TEXT")
+    _add_column(con, "worker_nodes", "file_sync_status", "TEXT DEFAULT ''")
+    _add_column(con, "tasks", "workdir", "TEXT DEFAULT ''")
+    con.execute(
+        """CREATE TABLE IF NOT EXISTS file_libraries (
+            id INTEGER PRIMARY KEY,
+            name TEXT NOT NULL,
+            path TEXT NOT NULL,
+            last_sync_at TEXT,
+            last_sync_status TEXT DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )"""
+    )
+    _import_legacy_library(con)
+
+
+def _import_legacy_library(con):
+    count = con.execute("SELECT COUNT(*) FROM file_libraries").fetchone()[0]
+    if count:
+        return
+    row = con.execute("SELECT value FROM settings WHERE key='file_root'").fetchone()
+    if not row:
+        return
+    try:
+        path = json.loads(row[0])
+    except (TypeError, json.JSONDecodeError):
+        path = row[0]
+    if isinstance(path, dict):
+        path = path.get("path") or ""
+    path = str(path or "").strip()
+    if not path:
+        return
+    stamp = now()
+    con.execute(
+        "INSERT INTO file_libraries(name, path, last_sync_status, created_at, updated_at) VALUES(?,?,?,?,?)",
+        ("默认资源库", path, "", stamp, stamp),
+    )
 
 
 def seed():

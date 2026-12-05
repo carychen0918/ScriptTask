@@ -12,10 +12,14 @@ const state = {
   logFrom: "",
   logTo: "",
   logPage: 1,
-  logPageSize: 20,
+  logPageSize: 10,
+  taskPage: 1,
+  taskQuery: "",
+  taskBefore: "",
+  navOpen: null,
 };
 
-const TITLES = { dashboard: "总览", tasks: "任务", projects: "项目", envs: "环境", workflows: "流程编排", nodes: "节点", logs: "执行记录", files: "文件库", vars: "环境变量", notify: "通知告警", users: "用户权限", assistant: "智能助手", settings: "设置" };
+const TITLES = { dashboard: "总览", tasks: "任务", envs: "环境", workflows: "流程编排", nodes: "节点", logs: "执行记录", files: "文件资源库", vars: "环境变量", notify: "通知告警", users: "用户权限", assistant: "智能助手", settings: "设置" };
 const MIRRORS = [
   ["清华", "https://pypi.tuna.tsinghua.edu.cn/simple"],
   ["阿里云", "https://mirrors.aliyun.com/pypi/simple"],
@@ -59,7 +63,7 @@ function modal(html, wide = false, onDismiss = null) {
 }
 function confirmBox(text) {
   return new Promise((resolve) => {
-    modal(`<h3>请确认</h3><p>${esc(text)}</p><div class="actions"><button class="btn ghost" id="no">取消</button><button class="btn danger" id="yes">确定</button></div>`);
+    modal(`<h3>请确认</h3><p>${esc(text)}</p><div class="actions"><button class="btn" id="no">取消</button><button class="btn primary" id="yes">确定</button></div>`);
     document.querySelector("#modal .mask").classList.add("center");
     document.querySelector("#modal .dialog").classList.add("compact");
     document.getElementById("no").onclick = () => { closeModal(); resolve(false); };
@@ -85,11 +89,20 @@ function splitInterval(sec) {
   if (sec && sec % 86400 === 0) return [sec / 86400, 86400];
   if (sec && sec % 3600 === 0) return [sec / 3600, 3600];
   if (sec && sec % 60 === 0) return [sec / 60, 60];
-  return [sec || 5, 60];
+  if (!sec) return [5, 60];
+  return [sec, 1];
 }
 function options(list, value, placeholder = "不指定") {
   const head = `<option value="">${esc(placeholder)}</option>`;
   return head + list.map((item) => `<option value="${item.id}" ${String(item.id) === String(value || "") ? "selected" : ""}>${esc(item.name)}</option>`).join("");
+}
+function nodeOptions(list, value) {
+  const head = `<option value="">本机</option>`;
+  return head + (list || []).map((item) => {
+    const where = item.address ? `${item.address}${item.port ? ":" + item.port : ""}` : "";
+    const label = where ? `${item.name}（${where}）` : item.name;
+    return `<option value="${item.id}" ${String(item.id) === String(value || "") ? "selected" : ""}>${esc(label)}</option>`;
+  }).join("");
 }
 
 function showLogin() {
@@ -99,10 +112,10 @@ function showLogin() {
       <section class="login-copy">
         <img class="mark" src="/icon.png" width="56" height="56" alt="ScriptTask">
         <h1>把 Python 脚本<br>放进一个桌面调度台</h1>
-        <p>定时任务、虚拟环境、在线改代码、流程编排和告警都在本机完成。不需要授权码，也不需要 Docker。</p>
+        <p>定时任务、虚拟环境、文件同步、流程编排和告警都在本机完成。不需要授权码，也不需要 Docker。</p>
         <div class="points">
           <div><strong>Cron / 间隔 / 一次</strong><span>到点运行，失败可重试</span></div>
-          <div><strong>项目与环境</strong><span>ZIP、Git、多版本 Python</span></div>
+          <div><strong>节点与环境</strong><span>SSH 到其他服务器，多版本 Python</span></div>
           <div><strong>流程即接口</strong><span>脚本可以直接被 HTTP 调用</span></div>
           <div><strong>告警</strong><span>邮件、钉钉、飞书、企业微信</span></div>
         </div>
@@ -119,37 +132,87 @@ function showLogin() {
     event.preventDefault();
     try {
       await api("/api/login", { method: "POST", body: { username: val("username"), password: val("password") } });
-      await boot();
+      await boot(true);
     } catch (error) { toast(error.message, false); }
   };
 }
 
-const NAV_GROUPS = [["工作", ["dashboard", "tasks", "workflows", "projects", "envs"]], ["运行", ["nodes", "logs"]], ["配置", ["files", "vars", "notify", "users", "assistant", "settings"]]];
-const SUBS = { dashboard: "系统状态、任务执行和本机性能", tasks: "创建、调度和立即运行", workflows: "把多个脚本连成流程", projects: "管理脚本所在的目录", envs: "为每个环境单独安装插件", nodes: "把任务分到其他电脑", logs: "查看每一次执行", files: "脚本可以直接读取的文件", vars: "所有任务都能读到的变量", notify: "失败或成功时发出通知", users: "账号和页面权限", assistant: "用一句话管理任务", settings: "主题、日志和退出程序" };
+const NAV_GROUPS = [["work", "工作", ["dashboard", "tasks", "workflows", "envs"]], ["run", "运行", ["nodes", "logs"]], ["config", "配置", ["files", "vars", "notify", "users", "assistant", "settings"]]];
+const NAV_ICONS = {
+  dashboard: '<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/>',
+  tasks: '<path d="M9 6h12M9 12h12M9 18h12"/><path d="M4 6h.01M4 12h.01M4 18h.01"/>',
+  workflows: '<path d="M6 3v12"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="6" r="3"/><path d="M18 9v3a3 3 0 0 1-3 3H9"/>',
+  envs: '<path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z"/><path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"/>',
+  nodes: '<rect x="3" y="4" width="18" height="6" rx="1"/><rect x="3" y="14" width="18" height="6" rx="1"/><path d="M7 7h.01M7 17h.01"/>',
+  logs: '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5M8 13h8M8 17h5"/>',
+  files: '<path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
+  vars: '<path d="M8 8l-4 4 4 4M16 8l4 4-4 4M13 6l-2 12"/>',
+  notify: '<path d="M6 8a6 6 0 1 1 12 0c0 7 3 7 3 9H3c0-2 3-2 3-9"/><path d="M10 20a2 2 0 0 0 4 0"/>',
+  users: '<path d="M16 21v-2a4 4 0 0 0-4-4H7a4 4 0 0 0-4 4v2"/><circle cx="9.5" cy="7" r="3"/><path d="M20 8v6M17 11h6"/>',
+  assistant: '<path d="M21 15a2 2 0 0 1-2 2H8l-5 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>',
+  settings: '<circle cx="12" cy="12" r="3"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>',
+};
+function navIcon(id) {
+  return `<svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${NAV_ICONS[id] || ""}</svg>`;
+}
+const SUBS = { dashboard: "系统状态、任务执行和本机性能", tasks: "列表查看任务信息，并选择在本机或其他节点执行", workflows: "把多个脚本连成流程", envs: "为每个环境单独安装插件", nodes: "登记地址、账号，以及这台机器的 Python 命令", logs: "查看每一次执行", files: "多个资源库，查看文件并同步到选定节点", vars: "所有任务都能读到的变量", notify: "失败或成功时发出通知", users: "账号和页面权限", assistant: "用一句话管理任务", settings: "主题、日志和退出程序" };
 const SCHEDULES = [["manual", "手动"], ["interval", "间隔"], ["once", "一次"], ["cron", "Cron"]];
 function scheduleOptions(current) {
   return SCHEDULES.map(([value, label]) => `<option value="${value}" ${current === value ? "selected" : ""}>${label}</option>`).join("");
 }
+function readNavOpen() {
+  try {
+    const data = JSON.parse(localStorage.getItem("st-nav") || "{}");
+    if (data && typeof data === "object" && !Array.isArray(data)) return data;
+  } catch (error) { /* 记不住时按默认展开 */ }
+  return {};
+}
+function writeNavOpen(id, open) {
+  const data = readNavOpen();
+  data[id] = !!open;
+  localStorage.setItem("st-nav", JSON.stringify(data));
+}
+function groupIdOf(page) {
+  const found = NAV_GROUPS.find(([, , ids]) => ids.includes(page));
+  return found ? found[0] : "";
+}
 function shell() {
   const allowed = new Set(state.pages.filter((page) => state.me.permissions.includes(page.id)).map((page) => page.id));
   const labels = Object.fromEntries(state.pages.map((page) => [page.id, page.label]));
-  const nav = NAV_GROUPS.map(([name, ids]) => {
-    const buttons = ids.filter((id) => allowed.has(id)).map((id) => `<button data-page="${id}" class="${id === state.page ? "active" : ""}">${esc(labels[id] || TITLES[id])}</button>`).join("");
-    return buttons ? `<div class="nav-label">${name}</div>${buttons}` : "";
+  const saved = readNavOpen();
+  const currentGroup = groupIdOf(state.page);
+  const nav = NAV_GROUPS.map(([id, name, ids]) => {
+    const buttons = ids.filter((item) => allowed.has(item)).map((item) => `<button data-page="${item}" class="${item === state.page ? "active" : ""}">${navIcon(item)}<span>${esc(labels[item] || TITLES[item])}</span></button>`).join("");
+    if (!buttons) return "";
+    const open = id === currentGroup || saved[id] !== false;
+    return `<div class="nav-group${open ? " open" : ""}" data-group="${id}"><button type="button" class="nav-label" data-nav-toggle="${id}" aria-expanded="${open ? "true" : "false"}"><span>${name}</span><svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg></button><div class="nav-sub">${buttons}</div></div>`;
   }).join("");
   document.getElementById("app").innerHTML = `
     <div class="shell">
       <aside class="side">
-        <div class="brand"><img class="mark" src="/icon.png" width="42" height="42" alt="ScriptTask"><div><b>ScriptTask</b><small>轻量调度台</small></div></div>
+        <div class="brand" id="brand-home"><img class="mark" src="/icon.png" width="42" height="42" alt="ScriptTask"><div><b>ScriptTask</b><small>轻量调度台</small></div></div>
         <nav class="nav">${nav}</nav>
         <div class="side-foot"><span class="avatar">${esc((state.me.username || "U").slice(0, 1).toUpperCase())}</span><span>${esc(state.me.username)}</span></div>
       </aside>
       <section class="main">
-        <header class="top"><div><h2 id="title">${esc(state.title)}</h2><p class="page-sub" id="subtitle">${esc(SUBS[state.page] || "")}</p></div><div class="row"><button class="btn small ghost" id="theme">主题</button><button class="btn small" id="logout">退出登录</button></div></header>
+        <header class="top"><div><h2 id="title">${esc(state.title)}</h2><p class="page-sub" id="subtitle">${esc(SUBS[state.page] || "")}</p></div><div class="row"><button class="btn small" id="home">回到首页</button><button class="btn small ghost" id="theme">主题</button><button class="btn small" id="logout">退出登录</button></div></header>
         <div class="content" id="content"></div>
       </section>
     </div>`;
   document.querySelectorAll("[data-page]").forEach((button) => button.onclick = () => go(button.dataset.page));
+  document.querySelectorAll("[data-nav-toggle]").forEach((button) => button.onclick = () => {
+    const group = button.closest(".nav-group");
+    const opening = !group.classList.contains("open");
+    group.classList.toggle("open", opening);
+    button.setAttribute("aria-expanded", opening ? "true" : "false");
+    writeNavOpen(button.dataset.navToggle, opening);
+  });
+  const homeGo = () => {
+    if (!state.me.permissions.includes("dashboard")) { toast("没有总览权限", false); return; }
+    go("dashboard");
+  };
+  document.getElementById("home").onclick = homeGo;
+  document.getElementById("brand-home").onclick = homeGo;
   document.getElementById("logout").onclick = async () => { await api("/api/logout", { method: "POST", body: {} }); showLogin(); };
   document.getElementById("theme").onclick = () => {
     const dark = !document.documentElement.classList.contains("dark");
@@ -171,6 +234,13 @@ async function go(page) {
   clearInterval(state.timer);
   if (!document.getElementById("content")) shell();
   document.querySelectorAll("[data-page]").forEach((button) => button.classList.toggle("active", button.dataset.page === page));
+  const group = document.querySelector(`.nav-group[data-group="${groupIdOf(page)}"]`);
+  if (group) {
+    group.classList.add("open");
+    const toggle = group.querySelector("[data-nav-toggle]");
+    if (toggle) toggle.setAttribute("aria-expanded", "true");
+    writeNavOpen(group.dataset.group, true);
+  }
   const title = document.getElementById("title");
   if (title) title.textContent = state.title;
   const subtitle = document.getElementById("subtitle");
@@ -202,25 +272,43 @@ const PAGES = {
     }, 5000);
   },
   async tasks() {
-    const [tasks, projects, envs, nodes] = await Promise.all([api("/api/tasks"), api("/api/projects"), api("/api/envs"), api("/api/nodes")]);
-    state.cache = { tasks: tasks.items, projects: projects.items, envs: envs.items, nodes: nodes.items.filter((item) => !item.local) };
+    const qEl = document.getElementById("q");
+    if (qEl && state.page === "tasks") state.taskQuery = qEl.value;
+    const q = (state.taskQuery || "").trim().toLowerCase();
+    const [tasks, envs, nodes] = await Promise.all([api("/api/tasks"), api("/api/envs"), api("/api/nodes")]);
+    state.cache = { tasks: tasks.items, envs: envs.items, nodes: nodes.items.filter((item) => !item.local) };
+    const visible = tasks.items.filter((item) => !q || item.name.toLowerCase().includes(q));
+    const kept = document.querySelector(".list-scroll")?.scrollTop || 0;
     document.getElementById("content").innerHTML = `
-      <div class="row" style="justify-content:space-between;margin-bottom:12px">
-        <div class="row">
-          <input id="q" placeholder="搜索任务名或命令" style="min-width:220px">
-          <input id="before" type="datetime-local" title="只看这个时间之前会跑的任务">
-          <button class="btn" id="filter">筛选</button>
+      <div class="query-bar">
+        <div class="query-filters">
+          <label class="q-field"><span>任务名称</span><input id="q" placeholder="输入任务名称" value="${esc(state.taskQuery || "")}"></label>
+          ${refreshSelect()}
+          <button class="btn primary" id="filter">查询</button>
+          <button class="btn" id="reset-query">重置查询</button>
         </div>
-        <button class="btn primary" id="create">新建任务</button>
+        <div class="query-actions"><button class="btn create" id="create">新建任务</button></div>
       </div>
-      <div id="task-box">${taskTable(tasks.items)}</div>`;
-    document.getElementById("filter").onclick = async () => {
-      const data = await api(`/api/tasks?q=${encodeURIComponent(val("q"))}&before=${encodeURIComponent(val("before"))}`);
-      document.getElementById("task-box").innerHTML = taskTable(data.items);
-      bindTasks();
+      ${taskListCard(visible)}`;
+    const scroller = document.querySelector(".list-scroll");
+    if (scroller) scroller.scrollTop = kept;
+    document.getElementById("filter").onclick = () => { state.taskQuery = val("q"); state.taskPage = 1; PAGES.tasks(); };
+    document.getElementById("reset-query").onclick = () => {
+      const input = document.getElementById("q");
+      if (input) input.value = "";
+      state.taskQuery = "";
+      state.taskPage = 1;
+      PAGES.tasks();
     };
     document.getElementById("create").onclick = () => taskDialog();
     bindTasks();
+    bindPager((value, totalPages) => {
+      if (value === "prev") state.taskPage = Math.max(1, state.taskPage - 1);
+      else if (value === "next") state.taskPage = Math.min(totalPages, state.taskPage + 1);
+      else state.taskPage = Number(value) || 1;
+      PAGES.tasks();
+    });
+    bindRefresh(() => PAGES.tasks());
   },
   async projects() {
     if (state.editing?.type === "files") return projectFiles(state.editing.id);
@@ -228,7 +316,7 @@ const PAGES = {
     const envs = await api("/api/envs");
     state.cache = { projects: data.items, envs: envs.items };
     document.getElementById("content").innerHTML = `
-      <div class="row" style="margin-bottom:10px"><button class="btn primary" id="create">新建项目</button><button class="btn" id="upload">上传 ZIP</button></div>
+      <div class="row" style="margin-bottom:10px"><button class="btn create" id="create">新建项目</button><button class="btn" id="upload">上传 ZIP</button></div>
       <div class="card">${table(["项目", "来源", "工作路径", "最近同步", "操作"], data.items.map((item) => [
         `<b>${esc(item.name)}</b><div class="muted">${esc(item.description || "")}</div>`,
         esc(item.source_type), esc(item.workdir || "/"), esc(item.last_sync_at || "—"),
@@ -241,29 +329,33 @@ const PAGES = {
   async envs() {
     const [data, py] = await Promise.all([api("/api/envs"), api("/api/pythons")]);
     state.cache = { envs: data.items, pythons: py.items };
+    const rows = data.items.map((item) => [
+      `<b>${esc(item.name)}</b>${item.description ? `<div class="muted">${esc(item.description)}</div>` : ""}`,
+      esc(item.python_path), esc(item.venv_path || "使用解释器本身"),
+      `<div class="ops"><button class="btn small" data-pip="${item.id}">安装插件</button> <button class="btn small" data-pkgs="${item.id}">已装插件</button> <button class="btn small" data-shell="${item.id}">执行命令</button> <button class="btn small danger" data-del-env="${item.id}">删除</button></div>`
+    ]);
     document.getElementById("content").innerHTML = `
-      <div class="row" style="margin-bottom:10px"><button class="btn primary" id="create">新建环境</button><button class="btn" id="rescan">重新扫描 Python</button></div>
-      <div class="card">${table(["环境", "解释器", "虚拟环境", "操作"], data.items.map((item) => [
-        `<b>${esc(item.name)}</b><div class="muted">${esc(item.description || "")}</div>`,
-        esc(item.python_path), esc(item.venv_path || "使用解释器本身"),
-        `<button class="btn small" data-pip="${item.id}">安装插件</button> <button class="btn small" data-pkgs="${item.id}">已装插件</button> <button class="btn small" data-shell="${item.id}">执行命令</button> <button class="btn small danger" data-del-env="${item.id}">删除</button>`
-      ]))}</div>`;
+      <div class="query-bar"><div class="query-filters"><button class="btn" id="rescan">重新扫描 Python</button>${refreshSelect()}<button class="btn primary" id="filter">查询</button></div><div class="query-actions"><button class="btn create" id="create">新建环境</button></div></div>
+      ${pagedCard("envs", ["环境", "解释器", "虚拟环境", "操作"], rows)}`;
     document.getElementById("create").onclick = () => envDialog();
     document.getElementById("rescan").onclick = async () => { state.cache.pythons = (await api("/api/pythons")).items; toast(`找到 ${state.cache.pythons.length} 个解释器`); };
+    document.getElementById("filter").onclick = () => PAGES.envs();
     bindEnvs();
+    bindListPager("envs", () => PAGES.envs());
   },
   async workflows() {
     if (state.editing?.type === "workflow") return workflowEditor(state.editing.id);
     const data = await api("/api/workflows");
     state.cache = { workflows: data.items };
+    const rows = data.items.map((item) => [
+      `<b>${esc(item.name)}</b><div class="muted">${esc(item.description || "")} · ${item.graph.nodes.length} 个节点</div>`,
+      pill(item.schedule_type) + " " + (item.enabled ? "启用" : "未启用"),
+      `<code>${esc(location.origin + "/api/hooks/" + item.hook_token)}</code>`,
+      `<div class="ops"><button class="btn small" data-wf="${item.id}">编排</button> <button class="btn small primary" data-run-wf="${item.id}">运行</button> <button class="btn small danger" data-del-wf="${item.id}">删除</button></div>`
+    ]);
     document.getElementById("content").innerHTML = `
-      <div class="row" style="margin-bottom:10px"><button class="btn primary" id="create">新建流程</button></div>
-      <div class="card">${table(["流程", "调度", "外部触发", "操作"], data.items.map((item) => [
-        `<b>${esc(item.name)}</b><div class="muted">${esc(item.description || "")} · ${item.graph.nodes.length} 个节点</div>`,
-        pill(item.schedule_type) + " " + (item.enabled ? "启用" : "未启用"),
-        `<code>${esc(location.origin + "/api/hooks/" + item.hook_token)}</code>`,
-        `<button class="btn small" data-wf="${item.id}">编排</button> <button class="btn small" data-run-wf="${item.id}">运行</button> <button class="btn small danger" data-del-wf="${item.id}">删除</button>`
-      ]))}</div>`;
+      <div class="query-bar"><div class="query-filters">${refreshSelect()}<button class="btn primary" id="filter">查询</button></div><div class="query-actions"><button class="btn create" id="create">新建流程</button></div></div>
+      ${pagedCard("workflows", ["流程", "调度", "外部触发", "操作"], rows)}`;
     document.getElementById("create").onclick = async () => {
       const created = await api("/api/workflows", { method: "POST", body: { name: "未命名流程", graph: { nodes: [], edges: [] }, schedule_type: "manual" } });
       state.editing = { type: "workflow", id: created.id };
@@ -274,155 +366,197 @@ const PAGES = {
     document.querySelectorAll("[data-del-wf]").forEach((button) => button.onclick = async () => {
       if (await confirmBox("删除这个流程？")) { await api(`/api/workflows/${button.dataset.delWf}`, { method: "DELETE" }); go("workflows"); }
     });
+    document.getElementById("filter").onclick = () => PAGES.workflows();
+    bindListPager("workflows", () => PAGES.workflows());
   },
   async nodes() {
     const data = await api("/api/nodes");
+    state.nodeItems = data.items;
+    const rows = data.items.map((item) => [
+      `<b>${esc(item.name)}</b>${item.remark ? `<div class="muted">${esc(item.remark)}</div>` : ""}`,
+      esc(item.local ? "本机" : `${item.address || "—"}${item.port ? ":" + item.port : ""}`),
+      esc(item.local ? "—" : (item.username || "—")),
+      esc(item.local ? "本机环境" : (item.python_cmd || "python3")),
+      esc(item.local ? "—" : (item.remote_dir || "未设置")),
+      pill(item.status),
+      item.local
+        ? `<span class="muted">任务选「本机」时在这里执行</span>`
+        : `<div class="ops"><button class="btn small" data-test-node="${item.id}">测试连接</button> <button class="btn small" data-wheels="${item.id}">安装插件</button> <button class="btn small" data-packages="${item.id}">已装插件</button> <button class="btn small" data-edit-node="${item.id}">编辑</button> <button class="btn small danger" data-del-node="${item.id}">删除</button></div>`
+    ]);
     document.getElementById("content").innerHTML = `
-      <div class="row" style="margin-bottom:10px"><button class="btn primary" id="create">添加工作节点</button></div>
-      <div class="card">${table(["节点", "状态", "CPU", "内存", "磁盘", "操作"], data.items.map((item) => [
-        `<b>${esc(item.name)}</b><div class="muted">${esc(item.platform || "")} ${esc(item.host || "")}</div>`,
-        pill(item.status), `${item.cpu || 0}%`, `${item.mem || 0}%`, `${item.disk || 0}%`,
-        item.local ? "主控同时负责任务执行" : `<button class="btn small danger" data-del-node="${item.id}">删除</button>`
-      ]))}</div>
-      <p class="muted">远程电脑不需要 Docker。添加节点后，把启动命令复制到那台电脑执行即可。远程任务使用那台电脑启动代理时的 Python。</p>`;
-    document.getElementById("create").onclick = async () => {
-      const name = prompt("节点名称", "办公室电脑");
-      if (!name) return;
-      const created = await api("/api/nodes", { method: "POST", body: { name } });
-      modal(`<h3>节点已创建</h3><p>在工作电脑上进入本程序目录后执行：</p><pre class="log">py -3 run.py --agent --master ${esc(location.origin)} --token ${esc(created.token)} --name ${esc(name)}</pre><div class="actions"><button class="btn primary" id="ok">知道了</button></div>`);
-      document.getElementById("ok").onclick = () => { closeModal(); go("nodes"); };
-    };
-    document.querySelectorAll("[data-del-node]").forEach((button) => button.onclick = async () => {
-      if (await confirmBox("删除这个节点？")) { await api(`/api/nodes/${button.dataset.delNode}`, { method: "DELETE" }); go("nodes"); }
+      <div class="query-bar"><div class="query-filters">${refreshSelect()}<button class="btn primary" id="filter">查询</button></div><div class="query-actions"><button class="btn create" id="create">添加节点</button></div></div>
+      ${pagedCard("nodes", ["节点", "地址", "账号", "Python", "远程目录", "状态", "操作"], rows)}
+      <p class="muted">每台节点单独填写 Python 命令。CentOS 上常是 python，Rocky 上常是 python3。安装插件时用该节点自己的命令，并把所选目录里的 whl 装到那台服务器。</p>`;
+    document.getElementById("create").onclick = () => nodeDialog();
+    document.querySelectorAll("[data-test-node]").forEach((button) => button.onclick = async () => {
+      try { await api(`/api/nodes/${button.dataset.testNode}/test`, { method: "POST", body: {} }); toast("连接成功"); go("nodes"); }
+      catch (error) { toast(error.message, false); }
     });
-    clearInterval(state.timer);
-    state.timer = setInterval(() => { if (state.page === "nodes" && !state.editing) PAGES.nodes().catch(() => {}); }, 5000);
+    document.querySelectorAll("[data-wheels]").forEach((button) => button.onclick = () => wheelDialog(state.nodeItems.find((item) => item.id === Number(button.dataset.wheels))));
+    document.querySelectorAll("[data-packages]").forEach((button) => button.onclick = () => nodePackages(state.nodeItems.find((item) => item.id === Number(button.dataset.packages))));
+    document.querySelectorAll("[data-edit-node]").forEach((button) => button.onclick = () => nodeDialog(state.nodeItems.find((item) => item.id === Number(button.dataset.editNode))));
+    document.querySelectorAll("[data-del-node]").forEach((button) => button.onclick = async () => {
+      if (await confirmBox("删除这个节点？已经指定它的任务会改回本机执行。")) { await api(`/api/nodes/${button.dataset.delNode}`, { method: "DELETE" }); go("nodes"); }
+    });
+    document.getElementById("filter").onclick = () => PAGES.nodes();
+    bindListPager("nodes", () => PAGES.nodes());
   },
   async logs() {
+    if (document.getElementById("task_q") && state.page === "logs") {
+      state.logTaskName = val("task_q");
+      state.logTaskId = "";
+      state.logStatus = val("status");
+      state.logFrom = "";
+      state.logTo = "";
+    }
     const status = state.logStatus || "";
-    const taskId = state.logTaskId || "";
-    const timeFrom = state.logFrom || "";
-    const timeTo = state.logTo || "";
+    const taskName = (state.logTaskName || "").trim();
+    const taskId = taskName ? "" : (state.logTaskId || "");
     const page = Math.max(1, Number(state.logPage) || 1);
-    const pageSize = Number(state.logPageSize) || 20;
+    const pageSizeValue = pageSize();
     const params = new URLSearchParams();
     params.set("page", String(page));
-    params.set("page_size", String(pageSize));
+    params.set("page_size", String(pageSizeValue));
     if (status) params.set("status", status);
-    if (taskId) params.set("task_id", taskId);
-    if (timeFrom) params.set("from", timeFrom);
-    if (timeTo) params.set("to", timeTo);
+    if (taskName) params.set("q", taskName);
+    else if (taskId) params.set("task_id", taskId);
     const data = await api("/api/runs?" + params.toString());
     state.logPage = data.page || page;
-    state.logPageSize = data.page_size || pageSize;
+    state.logPageSize = pageSizeValue;
     const total = Number(data.total) || 0;
-    const totalPages = Math.max(1, Math.ceil(total / (data.page_size || pageSize)));
+    const totalPages = Math.max(1, Math.ceil(total / pageSizeValue) || 1);
     const statuses = [["", "全部状态"], ["success", "成功"], ["failed", "失败"], ["running", "运行中"], ["queued", "排队"], ["stopped", "已停止"]];
-    const taskOptions = (data.tasks || []).map((item) => `<option value="${item.id}" ${String(item.id) === String(taskId) ? "selected" : ""}>${esc(item.name)}</option>`).join("");
-    const sizeOptions = [10, 20, 50, 100].map((size) => `<option value="${size}" ${Number(data.page_size) === size ? "selected" : ""}>${size} 条/页</option>`).join("");
+    const kept = document.querySelector(".list-scroll")?.scrollTop || 0;
+    const rows = data.items.map((row, index) => [
+      `<input class="log-pick" type="checkbox" value="${row.id}">`,
+      (state.logPage - 1) * pageSizeValue + index + 1,
+      esc(row.task_name || row.workflow_name || ""), esc(row.node_name || "本机"), esc(row.trigger || ""), pill(row.status), esc(row.started_at || row.created_at || "—"),
+      esc(runDuration(row) || "—"),
+      `<div class="ops"><button class="btn small" data-log="${row.id}">日志</button> ${row.status === "running" || row.status === "queued" ? `<button class="btn small danger" data-stop="${row.id}">停止</button>` : ""} <a class="btn small" href="/api/runs/${row.id}/log?download=1">下载</a></div>`
+    ]);
     document.getElementById("content").innerHTML = `
-      <div class="card filters">
-        <div class="row">
-          <label class="filter-field"><span>任务</span>
-            <select id="task_id"><option value="">全部任务</option>${taskOptions}</select>
-          </label>
-          <label class="filter-field"><span>状态</span>
-            <select id="status">${statuses.map(([value, label]) => `<option value="${value}" ${value === status ? "selected" : ""}>${label}</option>`).join("")}</select>
-          </label>
-          <label class="filter-field"><span>开始时间</span><input type="datetime-local" id="time_from" value="${esc(timeFrom)}"></label>
-          <label class="filter-field"><span>结束时间</span><input type="datetime-local" id="time_to" value="${esc(timeTo)}"></label>
-          <div class="row filter-actions">
-            <button class="btn primary" id="filter">筛选</button>
-            <button class="btn ghost" id="reset-filter">重置</button>
-          </div>
+      <div class="query-bar">
+        <div class="query-filters">
+          <label class="q-field"><span>任务名称</span><input id="task_q" placeholder="输入任务名称" value="${esc(state.logTaskName || "")}"></label>
+          <label class="q-field"><span>状态</span><select id="status">${statuses.map(([value, label]) => `<option value="${value}" ${value === status ? "selected" : ""}>${label}</option>`).join("")}</select></label>
+          ${refreshSelect()}
+          <button class="btn primary" id="filter">查询</button>
+          <button class="btn" id="reset-filter">重置</button>
         </div>
+        <div class="query-actions"><button class="btn danger" id="delete-logs" disabled>删除</button></div>
       </div>
-      <div class="card">
-        <div class="row pager-bar">
-          <div class="muted">共 ${total} 条，第 ${state.logPage}/${totalPages} 页</div>
-          <div class="row">
-            <select id="page_size">${sizeOptions}</select>
-            <button class="btn small" id="prev-page" ${state.logPage <= 1 ? "disabled" : ""}>上一页</button>
-            <button class="btn small" id="next-page" ${state.logPage >= totalPages ? "disabled" : ""}>下一页</button>
-          </div>
-        </div>
-        ${table(["记录", "对象", "触发", "状态", "开始时间", "时长", "操作"], data.items.map((row) => [
-          row.id, esc(row.task_name || row.workflow_name || ""), esc(row.trigger || ""), pill(row.status), esc(row.started_at || row.created_at || "—"),
-          esc(runDuration(row) || "—"),
-          `<button class="btn small" data-log="${row.id}">日志</button> ${row.status === "running" || row.status === "queued" ? `<button class="btn small danger" data-stop="${row.id}">停止</button>` : ""} <a class="btn small" href="/api/runs/${row.id}/log?download=1">下载</a>`
-        ]))}
-      </div>`;
+      ${listCard(rows.length ? table([`<input type="checkbox" id="log-all" title="全选当前页">`, "序号", "对象", "归属节点", "触发", "状态", "开始时间", "时长", "操作"], rows) : `<p class="muted list-empty">这里还是空的。</p>`, state.logPage, totalPages, total)}`;
+    const scroller = document.querySelector(".list-scroll");
+    if (scroller) scroller.scrollTop = kept;
     const applyFilter = (resetPage = true) => {
-      state.logTaskId = val("task_id");
-      const selected = (data.tasks || []).find((item) => String(item.id) === String(state.logTaskId));
-      state.logTaskName = selected ? selected.name : "";
+      state.logTaskName = val("task_q");
+      state.logTaskId = "";
       state.logStatus = val("status");
-      state.logFrom = val("time_from");
-      state.logTo = val("time_to");
-      state.logPageSize = Number(val("page_size") || 20);
+      state.logFrom = "";
+      state.logTo = "";
       if (resetPage) state.logPage = 1;
-      go("logs");
+      PAGES.logs();
     };
     document.getElementById("filter").onclick = () => applyFilter(true);
     document.getElementById("reset-filter").onclick = () => {
+      const taskInput = document.getElementById("task_q");
+      if (taskInput) taskInput.value = "";
+      const statusInput = document.getElementById("status");
+      if (statusInput) statusInput.value = "";
       state.logTaskId = "";
       state.logTaskName = "";
       state.logStatus = "";
       state.logFrom = "";
       state.logTo = "";
       state.logPage = 1;
-      state.logPageSize = 20;
-      go("logs");
+      PAGES.logs();
     };
-    document.getElementById("page_size").onchange = () => applyFilter(true);
-    document.getElementById("prev-page").onclick = () => {
-      if (state.logPage <= 1) return;
-      state.logPage -= 1;
-      go("logs");
+    bindPager((value, pages) => {
+      if (value === "prev") state.logPage = Math.max(1, state.logPage - 1);
+      else if (value === "next") state.logPage = Math.min(pages, state.logPage + 1);
+      else state.logPage = Number(value) || 1;
+      PAGES.logs();
+    });
+    bindRefresh(() => PAGES.logs());
+    const syncLogDelete = () => {
+      const boxes = [...document.querySelectorAll(".log-pick")];
+      const picked = boxes.filter((item) => item.checked);
+      const all = document.getElementById("log-all");
+      const button = document.getElementById("delete-logs");
+      if (all) all.checked = boxes.length > 0 && picked.length === boxes.length;
+      if (button) button.disabled = !picked.length;
     };
-    document.getElementById("next-page").onclick = () => {
-      if (state.logPage >= totalPages) return;
-      state.logPage += 1;
-      go("logs");
+    const all = document.getElementById("log-all");
+    if (all) all.onclick = () => {
+      document.querySelectorAll(".log-pick").forEach((item) => { item.checked = all.checked; });
+      syncLogDelete();
+    };
+    document.querySelectorAll(".log-pick").forEach((item) => item.onclick = syncLogDelete);
+    const deleteLogs = document.getElementById("delete-logs");
+    if (deleteLogs) deleteLogs.onclick = async () => {
+      const ids = [...document.querySelectorAll(".log-pick:checked")].map((item) => Number(item.value));
+      if (!ids.length) return;
+      if (await confirmBox(`删除选中的 ${ids.length} 条执行记录？对应的日志会一并删除。`)) {
+        await api("/api/runs/delete", { method: "POST", body: { ids } });
+        PAGES.logs();
+      }
     };
     document.querySelectorAll("[data-log]").forEach((button) => button.onclick = () => showLog(button.dataset.log));
     document.querySelectorAll("[data-stop]").forEach((button) => button.onclick = async () => { await api(`/api/runs/${button.dataset.stop}/stop`, { method: "POST", body: {} }); go("logs"); });
   },
   async files() {
-    const data = await api("/api/vault");
+    if (state.editing?.type === "library") return libraryBrowser(state.editing.id);
+    const data = await api("/api/libraries");
+    state.libraries = data.items || [];
+    const rows = state.libraries.map((item) => [
+      `<b>${esc(item.name)}</b>`,
+      esc(item.path),
+      `${esc(item.last_sync_status || "尚未同步")}<div class="muted">${esc((item.last_sync_at || "").slice(0, 19) || "—")}</div>`,
+      `<div class="ops"><button class="btn small" data-open-lib="${item.id}">查看</button> <button class="btn small" data-sync-lib="${item.id}">同步</button> <button class="btn small" data-edit-lib="${item.id}">编辑</button> <button class="btn small danger" data-del-lib="${item.id}">删除</button></div>`
+    ]);
     document.getElementById("content").innerHTML = `
-      <div class="row" style="margin-bottom:10px"><input type="file" id="file"><input id="note" placeholder="备注"><button class="btn primary" id="upload">上传到文件库</button></div>
-      <div class="card">${table(["文件", "路径", "大小", "操作"], data.items.map((item) => [
-        esc(item.name), `<code>${esc(item.path)}</code>`, item.size, `<a class="btn small" href="/api/vault/${item.id}/download">下载</a> <button class="btn small danger" data-del-file="${item.id}">删除</button>`
-      ]))}</div>
-      <p class="muted">脚本里可以直接读取上面的绝对路径。这些文件不会随项目删除。</p>`;
-    document.getElementById("upload").onclick = async () => {
-      const file = document.getElementById("file").files[0];
-      if (!file) return toast("请选择文件", false);
-      const body = new FormData();
-      body.append("file", file);
-      body.append("note", val("note"));
-      await api("/api/vault", { method: "POST", body });
-      toast("已保存");
-      go("files");
-    };
-    document.querySelectorAll("[data-del-file]").forEach((button) => button.onclick = async () => {
-      if (await confirmBox("删除这个文件？")) { await api(`/api/vault/${button.dataset.delFile}`, { method: "DELETE" }); go("files"); }
+      <div class="query-bar"><div class="query-actions"><button class="btn create" id="create">新增资源库</button></div></div>
+      ${pagedCard("files", ["名称", "目录", "最近同步", "操作"], rows)}
+      <p class="muted">新增时填写名称并选择本机目录。查看时可在线编辑、新建文件和文件夹。同步时再选择要推送到哪些节点，发送的是该目录的全部文件。</p>`;
+    document.getElementById("create").onclick = () => libraryDialog();
+    document.querySelectorAll("[data-open-lib]").forEach((button) => button.onclick = () => { state.editing = { type: "library", id: Number(button.dataset.openLib) }; state.openPath = ""; go("files"); });
+    document.querySelectorAll("[data-sync-lib]").forEach((button) => button.onclick = () => syncLibraryDialog(state.libraries.find((item) => item.id === Number(button.dataset.syncLib))));
+    document.querySelectorAll("[data-edit-lib]").forEach((button) => button.onclick = () => libraryDialog(state.libraries.find((item) => item.id === Number(button.dataset.editLib))));
+    document.querySelectorAll("[data-del-lib]").forEach((button) => button.onclick = async () => {
+      if (await confirmBox("删除这个资源库记录？磁盘上的目录不会被删掉。")) { await api(`/api/libraries/${button.dataset.delLib}`, { method: "DELETE" }); go("files"); }
+    });
+    bindPager((value, totalPages) => {
+      state.listPage = state.listPage || {};
+      const current = Number(state.listPage.files) || 1;
+      if (value === "prev") state.listPage.files = Math.max(1, current - 1);
+      else if (value === "next") state.listPage.files = Math.min(totalPages, current + 1);
+      else state.listPage.files = Number(value) || 1;
+      PAGES.files();
     });
   },
   async vars() {
     const data = await api("/api/vars");
+    const rows = data.items.map((item) => [esc(item.key), item.secret ? "••••••" : esc(item.value), `<button class="btn small danger" data-del-var="${item.id}">删除</button>`]);
     document.getElementById("content").innerHTML = `
-      <div class="card" style="margin-bottom:12px">
-        <div class="row"><input id="key" placeholder="变量名，如 DB_HOST"><input id="value" placeholder="值"><label class="row"><input type="checkbox" id="secret"> 敏感</label><button class="btn primary" id="save">保存</button></div>
-        <p class="muted">脚本里用 os.getenv("变量名") 读取。敏感变量在列表里不回显。</p>
+      <div class="query-bar">
+        <div class="query-filters">
+          <label class="q-field"><span>变量名</span><input id="key" placeholder="如 DB_HOST"></label>
+          <label class="q-field"><span>值</span><input id="value" placeholder="值"></label>
+          <label class="row"><input type="checkbox" id="secret"> 敏感</label>
+          <button class="btn primary" id="save">保存</button>
+          ${refreshSelect()}
+          <button class="btn primary" id="filter">查询</button>
+        </div>
       </div>
-      <div class="card">${table(["变量", "值", "操作"], data.items.map((item) => [esc(item.key), item.secret ? "••••••" : esc(item.value), `<button class="btn small danger" data-del-var="${item.id}">删除</button>`]))}</div>`;
+      <p class="muted list-note">脚本里用 os.getenv("变量名") 读取。敏感变量在列表里不回显。</p>
+      ${pagedCard("vars", ["变量", "值", "操作"], rows)}`;
     document.getElementById("save").onclick = async () => {
       await api("/api/vars", { method: "POST", body: { key: val("key"), value: val("value"), secret: checked("secret") } });
       toast("已保存"); go("vars");
     };
     document.querySelectorAll("[data-del-var]").forEach((button) => button.onclick = async () => { await api(`/api/vars/${button.dataset.delVar}`, { method: "DELETE" }); go("vars"); });
+    document.getElementById("filter").onclick = () => PAGES.vars();
+    bindListPager("vars", () => PAGES.vars());
   },
   async notify() {
     const data = await api("/api/notify");
@@ -453,22 +587,25 @@ const PAGES = {
   async users() {
     const data = await api("/api/users");
     state.cache = data;
+    const rows = data.items.map((item) => [
+      esc(item.username), item.role === "admin" ? "管理员" : "普通用户", esc(item.permissions.join("、")),
+      `<div class="ops"><button class="btn small" data-edit-user="${item.id}">编辑</button> <button class="btn small danger" data-del-user="${item.id}">删除</button></div>`
+    ]);
     document.getElementById("content").innerHTML = `
-      <div class="row" style="margin-bottom:10px"><button class="btn primary" id="create">新建用户</button></div>
-      <div class="card">${table(["用户", "角色", "权限", "操作"], data.items.map((item) => [
-        esc(item.username), item.role === "admin" ? "管理员" : "普通用户", esc(item.permissions.join("、")),
-        `<button class="btn small" data-edit-user="${item.id}">编辑</button> <button class="btn small danger" data-del-user="${item.id}">删除</button>`
-      ]))}</div>
-      <p class="muted">普通用户只能看到自己的项目，以及被加为协同人员的项目。</p>`;
+      <div class="query-bar"><div class="query-filters">${refreshSelect()}<button class="btn primary" id="filter">查询</button></div><div class="query-actions"><button class="btn create" id="create">新建用户</button></div></div>
+      ${pagedCard("users", ["用户", "角色", "权限", "操作"], rows)}
+      <p class="muted">普通用户只能看到自己创建的任务和流程。页面权限决定能打开哪些模块。</p>`;
     document.getElementById("create").onclick = () => userDialog();
     document.querySelectorAll("[data-edit-user]").forEach((button) => button.onclick = () => userDialog(data.items.find((item) => item.id === Number(button.dataset.editUser))));
     document.querySelectorAll("[data-del-user]").forEach((button) => button.onclick = async () => {
       if (await confirmBox("删除这个用户？")) { await api(`/api/users/${button.dataset.delUser}`, { method: "DELETE" }); go("users"); }
     });
+    document.getElementById("filter").onclick = () => PAGES.users();
+    bindListPager("users", () => PAGES.users());
   },
   async assistant() {
     document.getElementById("content").innerHTML = `
-      <div class="card chat" id="chat"><div class="bubble bot">可以说：系统状态、列出任务、运行任务 示例：打印时间、创建任务 每日问候 每 5 分钟 命令 python main.py 项目 hello</div></div>
+      <div class="card chat" id="chat"><div class="bubble bot">可以说：系统状态、列出任务、运行任务 示例：打印时间、创建任务 每日问候 每 5 分钟 命令 python main.py</div></div>
       <div class="row" style="margin-top:10px"><input id="message" style="flex:1" placeholder="用一句话管理任务"><button class="btn primary" id="send">发送</button></div>`;
     const send = async () => {
       const message = val("message").trim();
@@ -488,7 +625,7 @@ const PAGES = {
     const data = await api("/api/settings");
     document.getElementById("content").innerHTML = `
       <div class="card">
-        <p>版本 ${esc(data.version)}。这是本地桌面版，<b>没有授权码，也不限制任务、项目和环境数量</b>。</p>
+        <p>版本 ${esc(data.version)}。这是本地桌面版，<b>没有授权码，也不限制任务、节点和环境数量</b>。</p>
         <p class="muted">数据目录：${esc(data.data_dir)}</p>
         <label class="field"><span>界面</span><select id="theme"><option value="light" ${data.theme !== "dark" ? "selected" : ""}>明亮</option><option value="dark" ${data.theme === "dark" ? "selected" : ""}>暗色</option></select></label>
         <label class="field"><span>日志保留天数</span><input id="days" type="number" value="${esc(data.log_keep_days)}"></label>
@@ -522,18 +659,17 @@ function parseStamp(value) {
   return Date.parse(text.replace(" ", "T"));
 }
 function formatDuration(ms) {
-  let left = Math.max(0, Math.round(Number(ms) || 0));
-  const hours = Math.floor(left / 3600000);
-  left %= 3600000;
-  const minutes = Math.floor(left / 60000);
-  left %= 60000;
-  const seconds = Math.floor(left / 1000);
-  const millis = left % 1000;
+  const total = Math.max(0, Math.round(Number(ms) || 0));
+  if (total < 1000) return "不到 1 秒";
+  let left = Math.floor(total / 1000);
+  const hours = Math.floor(left / 3600);
+  left %= 3600;
+  const minutes = Math.floor(left / 60);
+  const seconds = left % 60;
   const parts = [];
   if (hours) parts.push(`${hours}小时`);
   if (minutes) parts.push(`${minutes}分`);
-  if (seconds) parts.push(`${seconds}秒`);
-  if (millis || !parts.length) parts.push(`${millis}毫秒`);
+  if (seconds || !parts.length) parts.push(`${seconds}秒`);
   return parts.join("");
 }
 function spent(start, end) {
@@ -607,7 +743,7 @@ function dashOverview(data) {
   const online = nodes.filter((item) => item.status === "online").length;
   return `<section class="board">
       <b>系统概览</b><div class="muted">${esc(host.name || "本机")}</div>
-      <div class="quad" style="margin-top:14px">${kpi("blue", data.counts.tasks, "任务数")}${kpi("green", data.counts.enabled, "活跃任务")}${kpi("purple", data.counts.envs, "环境数量")}${kpi("orange", data.counts.projects, "项目数量")}</div>
+      <div class="quad" style="margin-top:14px">${kpi("blue", data.counts.tasks, "任务数")}${kpi("green", data.counts.enabled, "活跃任务")}${kpi("purple", data.counts.envs, "环境数量")}${kpi("orange", data.counts.nodes || 0, "节点数量")}</div>
       <div class="split-2" style="margin-top:12px"><div class="strip"><b>工作节点</b><span>${online} / ${nodes.length} 已连接</span></div><div class="strip"><b>系统运行时间</b><span>${uptimeText(host.uptime)}</span></div></div>
       <p class="board-label">今日</p>
       <div class="trio">${kpi("blue", data.today.total, "执行次数")}${kpi("green", data.today.success, "成功次数")}${kpi("orange", `${todayRate}%`, "成功率")}</div>
@@ -625,7 +761,7 @@ function dashTasks(data) {
   return `<section class="board"><b>任务状态分布</b><div class="muted">当前任务状态</div><div class="split-2" style="margin-top:12px">${kpi("green", data.counts.enabled, "运行中")}${kpi("orange", paused, "已暂停")}</div></section>
     <div class="trio" style="margin-top:12px">
       <section class="board"><b>最近执行</b><div class="muted">最新的任务执行记录</div><div class="stack">${recent}</div></section>
-      <section class="board"><b>项目任务分布</b><div class="muted">按项目统计</div><div class="stack">${distList((data.groups || {}).projects || [], "green")}</div></section>
+      <section class="board"><b>节点任务分布</b><div class="muted">按调度节点统计</div><div class="stack">${distList((data.groups || {}).nodes || [], "green")}</div></section>
       <section class="board"><b>环境任务分布</b><div class="muted">按环境统计</div><div class="stack">${distList((data.groups || {}).envs || [], "purple")}</div></section>
     </div>
     <section class="board" style="margin-top:12px"><b>即将执行</b><div class="stack">${upcoming}</div></section>
@@ -723,7 +859,7 @@ function openTaskRuns(id, name) {
     toast("没有执行记录权限", false);
     return;
   }
-  state.logTaskId = String(id);
+  state.logTaskId = "";
   state.logTaskName = name || "";
   state.logStatus = "";
   state.logFrom = "";
@@ -738,24 +874,194 @@ function table(heads, rows) {
   if (!rows.length) return `<p class="muted">这里还是空的。</p>`;
   return `<table><thead><tr>${heads.map((item) => `<th>${item}</th>`).join("")}</tr></thead><tbody>${rows.map((row) => `<tr>${row.map((cell) => `<td>${cell}</td>`).join("")}</tr>`).join("")}</tbody></table>`;
 }
-function taskTable(items) {
+function cronPhrase(expr) {
+  const parts = String(expr || "").trim().split(/\s+/);
+  if (parts.length < 5) return expr ? expr : "按时间";
+  const [min, hour, day, month, week] = parts;
+  const weekNames = ["日", "一", "二", "三", "四", "五", "六"];
+  const clock = /^\d+$/.test(min) && /^\d+$/.test(hour) ? `${String(hour).padStart(2, "0")}:${String(min).padStart(2, "0")}` : "";
+  const weekText = (token) => {
+    const text = String(token || "*").replace(/\b7\b/g, "0");
+    if (text === "*" || text === "?") return "";
+    if (text === "1-5") return "工作日";
+    if (text === "0,6" || text === "6,0") return "周末";
+    const range = text.match(/^(\d)-(\d)$/);
+    if (range) return `周${weekNames[Number(range[1]) % 7]}到周${weekNames[Number(range[2]) % 7]}`;
+    if (/^[\d,]+$/.test(text)) return text.split(",").map((item) => `周${weekNames[Number(item) % 7]}`).join("、");
+    return "";
+  };
+  if (month === "*" && day === "*" && (week === "*" || week === "?")) {
+    const everyMin = min.match(/^\*\/(\d+)$/);
+    const everyHour = hour.match(/^\*\/(\d+)$/);
+    if (everyMin && hour === "*") return `每 ${everyMin[1]} 分钟`;
+    if (min === "0" && everyHour) return `每 ${everyHour[1]} 小时`;
+    if (min === "0" && hour === "*") return "每小时整点";
+    if (/^\d+$/.test(min) && hour === "*") return `每小时 ${String(min).padStart(2, "0")} 分`;
+    if (clock) return `每天 ${clock}`;
+  }
+  if (month === "*" && day === "*" && clock) {
+    const when = weekText(week);
+    if (when) return `${when} ${clock}`;
+  }
+  if (month === "*" && (week === "*" || week === "?") && /^\d+$/.test(day) && clock) return `每月 ${Number(day)} 日 ${clock}`;
+  if (day === "*" && (week === "*" || week === "?") && /^\d+$/.test(month) && clock) return `每年 ${Number(month)} 月每天 ${clock}`;
+  if (/^\d+$/.test(month) && /^\d+$/.test(day) && (week === "*" || week === "?") && clock) return `每年 ${Number(month)} 月 ${Number(day)} 日 ${clock}`;
+  return expr;
+}
+function scheduleText(item) {
+  if (item.schedule_type === "interval") {
+    const [num, unit] = splitInterval(item.interval_sec);
+    const names = { 1: "秒", 60: "分钟", 3600: "小时", 86400: "天" };
+    return `每 ${num} ${names[unit] || "秒"}`;
+  }
+  if (item.schedule_type === "cron") return cronPhrase(item.cron_expr);
+  if (item.schedule_type === "once") {
+    const when = String(item.run_at || "").replace("T", " ").slice(0, 16);
+    return when ? `一次 ${when}` : "一次";
+  }
+  return "手动";
+}
+function dependText(item) {
+  const ids = item.depends_on || [];
+  if (!ids.length) return "";
+  const names = ids.map((id) => (state.cache.tasks || []).find((row) => row.id === id)?.name || ("#" + id));
+  return `依赖 ${names.join("、")}`;
+}
+function pageSize() {
+  const n = Number(localStorage.getItem("st-page-size") || 15);
+  return [10, 15, 20, 50].includes(n) ? n : 15;
+}
+function refreshPref() {
+  if (localStorage.getItem("st-refresh-on") === "0") return { on: false, sec: 10 };
+  const sec = Number(localStorage.getItem("st-refresh-sec") || 10);
+  return { on: true, sec: [5, 10, 30, 60].includes(sec) ? sec : 10 };
+}
+function refreshSelect() {
+  const { on, sec } = refreshPref();
+  const current = on ? String(sec) : "0";
+  const options = [["0", "关闭"], ["5", "5 秒"], ["10", "10 秒"], ["30", "30 秒"], ["60", "60 秒"]];
+  return `<label class="q-field"><span>刷新</span><select id="refresh-every">${options.map(([value, label]) => `<option value="${value}" ${value === current ? "selected" : ""}>${label}</option>`).join("")}</select></label>`;
+}
+function bindRefresh(reload) {
+  const every = document.getElementById("refresh-every");
+  if (every) every.onchange = () => {
+    if (every.value === "0") localStorage.setItem("st-refresh-on", "0");
+    else {
+      localStorage.setItem("st-refresh-on", "1");
+      localStorage.setItem("st-refresh-sec", every.value);
+    }
+    armPageRefresh(reload);
+  };
+  armPageRefresh(reload);
+}
+function armPageRefresh(reload) {
+  clearInterval(state.timer);
+  const { on, sec } = refreshPref();
+  if (!on) return;
+  const page = state.page;
+  state.timer = setInterval(() => {
+    if (state.page !== page) return;
+    const modal = document.getElementById("modal");
+    if (modal && !modal.hidden) return;
+    const active = document.activeElement;
+    if (active && ["INPUT", "TEXTAREA", "SELECT"].includes(active.tagName)) return;
+    reload();
+  }, sec * 1000);
+}
+function pageWindow(page, total) {
+  if (total <= 7) return Array.from({ length: total }, (_, index) => index + 1);
+  const nums = [1, total, page - 1, page, page + 1].filter((item, index, list) => item >= 1 && item <= total && list.indexOf(item) === index).sort((a, b) => a - b);
+  const out = [];
+  nums.forEach((item, index) => {
+    if (index && item - nums[index - 1] > 1) out.push("…");
+    out.push(item);
+  });
+  return out;
+}
+function pagerBar(page, totalPages, total) {
+  const size = pageSize();
+  const buttons = pageWindow(page, totalPages).map((item) => item === "…" ? `<span class="pager-gap">…</span>` : `<button type="button" class="page-btn ${item === page ? "on" : ""}" data-page-go="${item}">${item}</button>`).join("");
+  const sizes = [10, 15, 20, 50].map((item) => `<option value="${item}" ${item === size ? "selected" : ""}>${item} 条/页</option>`).join("");
+  return `<div class="pager-bar pager-bottom" data-pages="${totalPages}"><div class="pager-right"><button type="button" class="page-btn" data-page-go="prev" ${page <= 1 ? "disabled" : ""}>‹</button>${buttons}<button type="button" class="page-btn" data-page-go="next" ${page >= totalPages ? "disabled" : ""}>›</button><span>到第</span><input id="page-jump" value="${page}" inputmode="numeric"><span>页</span><button type="button" class="btn small primary" id="page-jump-go">确定</button><span class="muted">共 ${total} 条</span><select id="page-size">${sizes}</select></div></div>`;
+}
+function listCard(body, page, totalPages, total) {
+  return `<div class="card list-card"><div class="list-scroll">${body}</div>${pagerBar(page, totalPages, total)}</div>`;
+}
+function bindPager(turn) {
+  const pages = Number(document.querySelector(".pager-bottom")?.dataset.pages || 1);
+  const go = (value) => turn(value, pages);
+  document.querySelectorAll("[data-page-go]").forEach((button) => button.onclick = () => {
+    if (button.disabled) return;
+    go(button.dataset.pageGo);
+  });
+  const jump = document.getElementById("page-jump-go");
+  if (jump) jump.onclick = () => go(String(Math.min(pages, Math.max(1, Number(val("page-jump")) || 1))));
+  const size = document.getElementById("page-size");
+  if (size) size.onchange = () => {
+    localStorage.setItem("st-page-size", size.value);
+    go("1");
+  };
+}
+function pagedView(key, rows) {
+  const size = pageSize();
+  const total = rows.length;
+  const totalPages = Math.max(1, Math.ceil(total / size) || 1);
+  state.listPage = state.listPage || {};
+  const page = Math.min(Math.max(1, Number(state.listPage[key]) || 1), totalPages);
+  state.listPage[key] = page;
+  const start = (page - 1) * size;
+  return { slice: rows.slice(start, start + size), page, totalPages, total, start };
+}
+function pagedCard(key, heads, rows) {
+  const view = pagedView(key, rows);
+  const indexed = view.slice.map((row, index) => [view.start + index + 1, ...row]);
+  const body = indexed.length ? table(["序号", ...heads], indexed) : `<p class="muted list-empty">这里还是空的。</p>`;
+  return listCard(body, view.page, view.totalPages, view.total);
+}
+function bindListPager(key, reload) {
+  bindPager((value, totalPages) => {
+    state.listPage = state.listPage || {};
+    const current = Number(state.listPage[key]) || 1;
+    if (value === "prev") state.listPage[key] = Math.max(1, current - 1);
+    else if (value === "next") state.listPage[key] = Math.min(totalPages, current + 1);
+    else state.listPage[key] = Number(value) || 1;
+    reload();
+  });
+  bindRefresh(reload);
+}
+function taskListCard(items) {
+  const size = pageSize();
+  const total = items.length;
+  const totalPages = Math.max(1, Math.ceil(total / size) || 1);
+  state.taskPage = Math.min(Math.max(1, Number(state.taskPage) || 1), totalPages);
+  const start = (state.taskPage - 1) * size;
+  const slice = items.slice(start, start + size);
+  return listCard(taskTable(slice, start), state.taskPage, totalPages, total);
+}
+function taskTable(items, start = 0) {
   state.taskItems = items;
-  if (!items.length) return `<p class="muted">这里还是空的。</p>`;
-  return `<div class="task-list">${items.map((item) => {
-    const lastCost = spent(item.last_started_at, item.last_finished_at);
-    return `<article class="task-card">
-    <div><b>${esc(item.name)}</b> ${pill(item.last_status)}<div class="muted">${esc(item.project_name || "未绑定项目")} · ${esc(item.command)}</div>${lastCost ? `<div class="muted">最近时长 ${esc(lastCost)}</div>` : ""}</div>
-    <div><div class="muted">调度</div>${pill(item.schedule_type)}<div class="muted">下次 ${esc(item.next_run_at || "—")}</div></div>
-    <div class="row">
-      <button class="btn small primary" data-run="${item.id}">运行</button>
-      <button class="btn small" data-runs="${item.id}" data-task-label="${esc(item.name)}">执行记录</button>
-      ${item.last_run_id ? `<button class="btn small" data-log="${item.last_run_id}">最近日志</button>` : ""}
-      <button class="btn small" data-edit="${item.id}">编辑</button>
-      <button class="btn small" data-toggle="${item.id}">${item.enabled ? "暂停" : "启用"}</button>
-      <button class="btn small danger" data-del="${item.id}">删除</button>
-    </div>
-  </article>`;
-  }).join("")}</div>`;
+  if (!items.length) return `<p class="muted list-empty">这里还是空的。</p>`;
+  const rows = items.map((item, index) => {
+    const nodeLabel = item.node_id ? (item.node_name || "节点") : "本机";
+    return [
+      start + index + 1,
+      esc(item.name),
+      esc(item.script_path || item.workdir || "默认目录"),
+      esc(item.env_name || "未指定"),
+      esc(scheduleText(item)),
+      esc(nodeLabel),
+      `<span class="nowrap">${esc((item.created_at || "").slice(0, 19))}</span>`,
+      `<span class="nowrap">${esc((item.next_run_at || "—").replace("T", " ").slice(0, 19))}</span>`,
+      item.enabled ? pill(item.last_status) : `<span class="pill">已暂停</span>`,
+      `<div class="ops">
+        <button class="btn small primary" data-run="${item.id}">运行</button>
+        <button class="btn small" data-edit="${item.id}">编辑</button>
+        <button class="btn small" data-toggle="${item.id}">${item.enabled ? "暂停" : "启用"}</button>
+        <button class="btn small danger" data-del="${item.id}">删除</button>
+      </div>`,
+    ];
+  });
+  return table(["序号", "任务", "工作目录", "环境", "调度", "调度节点", "创建时间", "下次执行", "状态", "操作"], rows);
 }
 function bindTasks() {
   document.querySelectorAll("[data-run]").forEach((button) => button.onclick = async () => { const data = await api(`/api/tasks/${button.dataset.run}/run`, { method: "POST", body: {} }); toast("已开始，记录 " + data.run_id); showLog(data.run_id); });
@@ -763,7 +1069,319 @@ function bindTasks() {
   document.querySelectorAll("[data-log]").forEach((button) => button.onclick = () => showLog(button.dataset.log));
   document.querySelectorAll("[data-edit]").forEach((button) => button.onclick = () => taskDialog(state.taskItems.find((item) => item.id === Number(button.dataset.edit))));
   document.querySelectorAll("[data-toggle]").forEach((button) => button.onclick = async () => { await api(`/api/tasks/${button.dataset.toggle}/toggle`, { method: "POST", body: {} }); go("tasks"); });
-  document.querySelectorAll("[data-del]").forEach((button) => button.onclick = async () => { if (await confirmBox("删除这个任务？")) { await api(`/api/tasks/${button.dataset.del}`, { method: "DELETE" }); go("tasks"); } });
+  document.querySelectorAll("[data-del]").forEach((button) => button.onclick = async () => { if (await confirmBox("删除这个任务？它的执行记录和日志会一并删除。")) { await api(`/api/tasks/${button.dataset.del}`, { method: "DELETE" }); go("tasks"); } });
+}
+function syncLines(syncs) {
+  if (!syncs || !syncs.length) return `<span class="muted">尚未同步</span>`;
+  const labels = { pending: "排队", syncing: "同步中", success: "已同步", failed: "失败" };
+  return syncs.map((item) => {
+    const when = (item.finished_at || item.created_at || "").slice(0, 16);
+    const extra = item.status === "failed" && item.message ? ` title="${esc(item.message)}"` : "";
+    return `<div${extra}>${esc(item.project_name)} · ${esc(labels[item.status] || item.status)}${when ? " " + esc(when) : ""}</div>`;
+  }).join("");
+}
+function commandDialog(node) {
+  if (!node) return;
+  const win = `py -3 run.py --agent --master ${location.origin} --token ${node.token} --name ${node.name}`;
+  const linux = `python3 run.py --agent --master ${location.origin} --token ${node.token} --name ${node.name}`;
+  const done = () => { closeModal(); go("nodes"); };
+  modal(`<h3>${esc(node.name)} 的启动命令</h3>
+    <p>在那台服务器上进入 ScriptTask 目录后执行。提示已连接后，节点状态会变成在线。</p>
+    <p class="muted">Windows</p><pre class="log">${esc(win)}</pre>
+    <p class="muted">Linux</p><pre class="log">${esc(linux)}</pre>
+    <div class="actions"><button class="btn primary" id="ok">知道了</button></div>`, false, done);
+  document.getElementById("ok").onclick = done;
+}
+function nodeDialog(node = {}) {
+  const editing = !!node.id;
+  modal(`<h3>${editing ? "编辑节点" : "添加节点"}</h3>
+    <label class="field"><span>名称</span><input id="name" value="${esc(node.name || "")}" placeholder="例如：办公室服务器"></label>
+    <div class="row"><label class="field" style="flex:1"><span>地址</span><input id="address" value="${esc(node.address || "")}" placeholder="192.168.1.20"></label>
+    <label class="field" style="width:120px"><span>端口</span><input id="port" type="number" value="${node.port || 22}"></label></div>
+    <div class="row"><label class="field" style="flex:1"><span>账号</span><input id="username" value="${esc(node.username || "")}" placeholder="ssh 用户名"></label>
+    <label class="field" style="flex:1"><span>密码</span><input id="password" type="password" placeholder="${node.has_password ? "已保存，留空不修改" : "登录密码"}"></label></div>
+    <label class="field"><span>远程目录</span><input id="remote_dir" value="${esc(node.remote_dir || "")}" placeholder="/opt/scripttask"></label>
+    <label class="field"><span>Python 命令</span><input id="python_cmd" value="${esc(node.python_cmd || "python3")}" placeholder="python3 或 python 或 /usr/bin/python3"></label>
+    <label class="field"><span>备注</span><input id="remark" value="${esc(node.remark || "")}" placeholder="这台机器用来跑什么"></label>
+    <p class="muted">每台机器单独填写。本机是 CentOS、命令是 python 时填 python；节点是 Rocky、命令是 python3 时填 python3。安装插件，以及以 python 或 python3 开头的任务，都用这条命令，不会用另一台机器的解释器。</p>
+    <div class="actions"><button class="btn ghost" id="cancel">取消</button><button class="btn primary" id="save">保存</button></div>`);
+  document.getElementById("cancel").onclick = closeModal;
+  document.getElementById("save").onclick = async () => {
+    const body = { name: val("name"), address: val("address"), port: Number(val("port") || 22), username: val("username"), password: val("password"), remote_dir: val("remote_dir"), python_cmd: val("python_cmd"), remark: val("remark") };
+    try {
+      await api(editing ? `/api/nodes/${node.id}` : "/api/nodes", { method: editing ? "PUT" : "POST", body });
+      closeModal();
+      toast(editing ? "节点已保存" : "节点已添加");
+      go("nodes");
+    } catch (error) { toast(error.message, false); }
+  };
+}
+function wheelDialog(node, path = "") {
+  if (!node) return;
+  const python = node.python_cmd || "python3";
+  modal(`<h3>安装插件到 ${esc(node.name)}</h3>
+    <p class="muted">使用这台节点的 Python 命令 <b>${esc(python)}</b> 执行 pip，不会用本机的 python。目录里的全部 whl（含子目录）都会安装，并且不访问外网，依赖包也要放在同一目录。</p>
+    <p class="muted">whl 必须匹配这台服务器的系统和 Python 版本。CentOS 6 的包不能装到 Rocky 上，请按节点分开准备目录。</p>
+    <label class="field"><span>whl 目录</span><span class="row"><input id="wheel_path" style="flex:1" value="${esc(path)}"><button class="btn" id="browse" type="button">浏览</button></span></label>
+    <div class="actions"><button class="btn ghost" id="cancel">取消</button><button class="btn primary" id="save">安装</button></div>`);
+  document.getElementById("cancel").onclick = closeModal;
+  document.getElementById("browse").onclick = () => {
+    const current = val("wheel_path");
+    pickFolder((chosen) => wheelDialog(node, chosen), () => wheelDialog(node, current), current);
+  };
+  document.getElementById("save").onclick = async () => {
+    const folder = val("wheel_path").trim();
+    if (!folder) return toast("请选择 whl 目录", false);
+    try {
+      const data = await api(`/api/nodes/${node.id}/wheels`, { method: "POST", body: { path: folder } });
+      watchJob(data.job_id, "nodes");
+    } catch (error) { toast(error.message, false); }
+  };
+}
+async function nodePackages(node) {
+  if (!node) return;
+  modal(`<h3>${esc(node.name)} 已安装的插件</h3><p class="muted">正在用 ${esc(node.python_cmd || "python3")} 查询…</p><pre class="log" id="pkglog"></pre><div class="actions"><button class="btn" id="close">关闭</button></div>`);
+  document.getElementById("close").onclick = closeModal;
+  try {
+    const data = await api(`/api/nodes/${node.id}/packages`);
+    const box = document.getElementById("pkglog");
+    if (box) box.textContent = data.output || "没有输出";
+  } catch (error) {
+    const box = document.getElementById("pkglog");
+    if (box) box.textContent = error.message;
+  }
+}
+function fileSize(size) {
+  const n = Number(size) || 0;
+  if (n < 1024) return `${n} B`;
+  if (n < 1048576) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / 1048576).toFixed(1)} MB`;
+}
+function libraryPreviewHtml(items, truncated) {
+  if (!items.length) return `<p class="muted">这个目录里还没有文件。</p>`;
+  const rows = items.map((item) => `${item.type === "dir" ? item.path + "/" : item.path}${item.type === "file" ? "  " + fileSize(item.size) : ""}`);
+  return `<div class="lib-preview">${rows.map((line) => `<div>${esc(line)}</div>`).join("")}</div>${truncated ? `<p class="muted">文件很多，这里只显示前面一部分。保存后查看完整结构，同步时仍会发送全部文件。</p>` : ""}`;
+}
+function libraryDialog(lib = null, draft = null) {
+  const editing = !!(lib && lib.id);
+  const name = draft ? draft.name : (lib?.name || "");
+  const path = draft ? draft.path : (lib?.path || "");
+  modal(`<h3>${editing ? "编辑资源库" : "新增资源库"}</h3>
+    <label class="field"><span>名称</span><input id="lib_name" value="${esc(name)}" placeholder="例如：脚本目录"></label>
+    <label class="field"><span>本机目录</span><span class="row"><input id="lib_path" style="flex:1" value="${esc(path)}" placeholder="选择当前服务器上的目录"><button class="btn" id="browse" type="button">浏览</button></span></label>
+    <div id="lib-preview"><p class="muted">选择目录后会加载其中的文件结构。</p></div>
+    <div class="actions"><button class="btn ghost" id="cancel">取消</button><button class="btn primary" id="save">保存</button></div>`);
+  const showPreview = async (folder) => {
+    const box = document.getElementById("lib-preview");
+    if (!box) return;
+    if (!folder) { box.innerHTML = `<p class="muted">选择目录后会加载其中的文件结构。</p>`; return; }
+    box.innerHTML = `<p class="muted">正在加载文件结构…</p>`;
+    try {
+      const data = await api("/api/library-preview?path=" + encodeURIComponent(folder));
+      const current = document.getElementById("lib-preview");
+      if (current) current.innerHTML = libraryPreviewHtml(data.items || [], data.truncated);
+    } catch (error) {
+      const current = document.getElementById("lib-preview");
+      if (current) current.innerHTML = `<p class="muted">${esc(error.message)}</p>`;
+    }
+  };
+  document.getElementById("cancel").onclick = closeModal;
+  document.getElementById("browse").onclick = () => {
+    const current = { name: val("lib_name"), path: val("lib_path") };
+    pickFolder((chosen) => libraryDialog(lib, { name: current.name, path: chosen }), () => libraryDialog(lib, current), current.path || "");
+  };
+  document.getElementById("lib_path").onchange = () => showPreview(val("lib_path").trim());
+  document.getElementById("save").onclick = async () => {
+    const body = { name: val("lib_name"), path: val("lib_path") };
+    try {
+      await api(editing ? `/api/libraries/${lib.id}` : "/api/libraries", { method: editing ? "PUT" : "POST", body });
+      closeModal();
+      toast(editing ? "资源库已保存" : "资源库已添加");
+      state.editing = null;
+      go("files");
+    } catch (error) { toast(error.message, false); }
+  };
+  if (path) showPreview(path);
+}
+async function syncLibraryDialog(lib) {
+  if (!lib) return;
+  let nodes = [];
+  try {
+    const data = await api("/api/nodes");
+    nodes = (data.items || []).filter((item) => !item.local);
+  } catch (error) { toast(error.message, false); return; }
+  if (!nodes.length) { toast("还没有服务器节点", false); return; }
+  modal(`<h3>同步「${esc(lib.name)}」</h3>
+    <p class="muted">会把 ${esc(lib.path)} 下的全部文件和目录结构推到选中节点的远程目录。可以多选。</p>
+    <div class="stack">${nodes.map((item) => `<label class="row"><input type="checkbox" class="sync-node" value="${item.id}" ${item.remote_dir ? "" : "disabled"}> ${esc(item.name)} <span class="muted">${esc(item.remote_dir || "未设置远程目录")}</span></label>`).join("")}</div>
+    <div class="actions"><button class="btn ghost" id="cancel">取消</button><button class="btn primary" id="save">开始同步</button></div>`);
+  document.getElementById("cancel").onclick = closeModal;
+  document.getElementById("save").onclick = async () => {
+    const node_ids = [...document.querySelectorAll(".sync-node:checked")].map((item) => Number(item.value));
+    if (!node_ids.length) { toast("请至少选择一个节点", false); return; }
+    try {
+      const data = await api(`/api/libraries/${lib.id}/sync`, { method: "POST", body: { node_ids } });
+      watchJob(data.job_id, "files");
+    } catch (error) { toast(error.message, false); }
+  };
+}
+async function libraryBrowser(id) {
+  const data = await api(`/api/libraries/${id}/tree`);
+  state.library = data.library;
+  state.files = data.items || [];
+  state.openPath = state.openPath || "";
+  state.openKind = "";
+  state.fileReq = 0;
+  document.getElementById("content").innerHTML = `
+    <div class="row" style="margin-bottom:10px"><button class="btn" id="back">返回</button><b>${esc(data.library.name)}</b><span class="muted">${esc(data.library.path)}</span><button class="btn" id="sync">同步</button><button class="btn create" id="new-file">新建文件</button><button class="btn create" id="new-dir">新建文件夹</button></div>
+    ${data.truncated ? `<p class="muted">文件很多，列表只显示前 ${state.files.length} 项。同步时仍会发送全部文件。</p>` : ""}
+    <div class="split"><div class="card tree" id="tree"></div><div class="card"><div class="row"><span id="filepath" class="muted">选择左侧文件</span><button class="btn primary" id="save">保存</button><button class="btn danger" id="remove">删除</button></div><div class="codebox"><pre class="gutter" id="gutter">1</pre><textarea id="code" spellcheck="false" placeholder="选择一个文本文件后可以在这里修改"></textarea></div></div></div>`;
+  document.getElementById("tree").onclick = (event) => {
+    const button = event.target.closest("button[data-path]");
+    if (!button) return;
+    const path = button.getAttribute("data-path") || "";
+    if (button.dataset.kind === "dir") selectLibraryDir(path);
+    else openLibraryFile(id, path);
+  };
+  document.getElementById("back").onclick = () => { state.editing = null; state.openPath = ""; go("files"); };
+  document.getElementById("code").oninput = updateGutter;
+  document.getElementById("code").onscroll = syncGutterScroll;
+  document.getElementById("save").onclick = () => saveLibraryFile(id);
+  document.getElementById("remove").onclick = () => deleteLibraryPath(id);
+  document.getElementById("sync").onclick = () => syncLibraryDialog(data.library);
+  document.getElementById("new-file").onclick = () => newLibraryEntry(id, "file");
+  document.getElementById("new-dir").onclick = () => newLibraryEntry(id, "dir");
+  drawLibraryTree();
+  updateGutter();
+}
+function drawLibraryTree(activePath = state.openPath || "") {
+  const root = document.getElementById("tree");
+  if (!root) return;
+  root.innerHTML = state.files.map((item) => {
+    const depth = Math.max(0, String(item.path).split("/").length - 1);
+    const name = String(item.path).split("/").pop();
+    const on = item.path === activePath ? " on" : "";
+    const label = item.type === "dir" ? `${name}/` : name;
+    return `<button type="button" class="${on.trim()}" data-path="${esc(item.path)}" data-kind="${item.type}" title="${esc(item.path)}" style="padding-left:${8 + depth * 14}px">${esc(label)}</button>`;
+  }).join("") || `<p class="muted">目录是空的</p>`;
+}
+function selectLibraryDir(path) {
+  state.openPath = path;
+  state.openKind = "dir";
+  const filepath = document.getElementById("filepath");
+  const code = document.getElementById("code");
+  if (filepath) filepath.textContent = `文件夹 ${path}`;
+  if (code) { code.value = ""; code.placeholder = "这是文件夹。可以在里面新建文件，或删除整个文件夹。"; }
+  updateGutter();
+  drawLibraryTree(path);
+}
+async function openLibraryFile(id, path) {
+  path = String(path || "").trim();
+  if (!path) return;
+  const req = (state.fileReq = (state.fileReq || 0) + 1);
+  const filepath = document.getElementById("filepath");
+  const code = document.getElementById("code");
+  if (!filepath || !code) return;
+  state.openKind = "file";
+  drawLibraryTree(path);
+  filepath.textContent = `加载中… ${path}`;
+  code.value = "";
+  code.placeholder = "";
+  updateGutter();
+  try {
+    const data = await api(`/api/libraries/${id}/file?path=${encodeURIComponent(path)}`);
+    if (req !== state.fileReq) return;
+    state.openPath = data.path;
+    filepath.textContent = data.path;
+    code.value = data.content ?? "";
+    code.scrollTop = 0;
+    updateGutter();
+    syncGutterScroll();
+    drawLibraryTree(data.path);
+    code.focus({ preventScroll: true });
+  } catch (error) {
+    if (req !== state.fileReq) return;
+    filepath.textContent = path;
+    toast(error.message || "打开失败", false);
+  }
+}
+async function saveLibraryFile(id) {
+  if (state.openKind !== "file" || !state.openPath) return toast("请先选择一个文件", false);
+  try {
+    await api(`/api/libraries/${id}/file`, { method: "PUT", body: { path: state.openPath, content: document.getElementById("code").value } });
+    toast("已写入磁盘");
+  } catch (error) { toast(error.message || "保存失败", false); }
+}
+async function deleteLibraryPath(id) {
+  if (!state.openPath) return toast("请先选择文件或文件夹", false);
+  const label = state.openKind === "dir" ? "删除这个文件夹及其里面的全部内容？" : "删除这个文件？";
+  if (!await confirmBox(label)) return;
+  try {
+    await api(`/api/libraries/${id}/entry?path=${encodeURIComponent(state.openPath)}`, { method: "DELETE" });
+    toast("已删除");
+    state.openPath = "";
+    state.openKind = "";
+    const tree = await api(`/api/libraries/${id}/tree`);
+    state.files = tree.items || [];
+    drawLibraryTree("");
+    const filepath = document.getElementById("filepath");
+    const code = document.getElementById("code");
+    if (filepath) filepath.textContent = "选择左侧文件";
+    if (code) code.value = "";
+    updateGutter();
+  } catch (error) { toast(error.message || "删除失败", false); }
+}
+function newLibraryEntry(id, kind) {
+  const title = kind === "dir" ? "新建文件夹" : "新建文件";
+  const placeholder = kind === "dir" ? "logs 或 data/output" : "main.py 或 spider/run.py";
+  modal(`<h3>${title}</h3>
+    <label class="field"><span>相对路径</span><input id="new_path" value="${kind === "dir" ? "" : "main.py"}" placeholder="${placeholder}"></label>
+    <p class="muted">相对当前资源库根目录。中间不存在的文件夹会自动创建。</p>
+    <div class="actions"><button class="btn ghost" id="cancel">取消</button><button class="btn primary" id="ok">创建</button></div>`);
+  const input = document.getElementById("new_path");
+  input.focus();
+  document.getElementById("cancel").onclick = closeModal;
+  const submit = async () => {
+    const path = val("new_path").trim().replace(/\\/g, "/").replace(/^\/+/, "");
+    if (!path) return toast("请填写路径", false);
+    if (path.includes("..")) return toast("路径不能包含 ..", false);
+    try {
+      if (kind === "dir") await api(`/api/libraries/${id}/folder`, { method: "POST", body: { path } });
+      else await api(`/api/libraries/${id}/file`, { method: "PUT", body: { path, content: defaultFileContent(path) } });
+      closeModal();
+      toast(kind === "dir" ? "文件夹已创建" : "文件已创建");
+      const tree = await api(`/api/libraries/${id}/tree`);
+      state.files = tree.items || [];
+      drawLibraryTree(path);
+      if (kind === "dir") selectLibraryDir(path);
+      else await openLibraryFile(id, path);
+    } catch (error) { toast(error.message || "创建失败", false); }
+  };
+  document.getElementById("ok").onclick = submit;
+  input.onkeydown = (event) => { if (event.key === "Enter") { event.preventDefault(); submit(); } };
+}
+function syncDialog(node) {
+  if (!node) return;
+  const projects = state.nodeProjects || [];
+  if (!projects.length) {
+    toast("还没有可同步的项目", false);
+    return;
+  }
+  modal(`<h3>同步脚本到 ${esc(node.name)}</h3>
+    <p class="muted">选中的项目会打包排队。节点在线时马上拉取；离线则等它连上后再同步。任务运行时也会再带一份最新脚本。</p>
+    <div class="stack">${projects.map((item) => `<label class="row"><input type="checkbox" class="sync-project" value="${item.id}" checked> ${esc(item.name)}</label>`).join("")}</div>
+    <div class="actions"><button class="btn ghost" id="cancel">取消</button><button class="btn primary" id="save">开始同步</button></div>`);
+  document.getElementById("cancel").onclick = closeModal;
+  document.getElementById("save").onclick = async () => {
+    const project_ids = [...document.querySelectorAll(".sync-project:checked")].map((item) => Number(item.value));
+    if (!project_ids.length) { toast("请至少选择一个项目", false); return; }
+    try {
+      const data = await api(`/api/nodes/${node.id}/sync`, { method: "POST", body: { project_ids } });
+      closeModal();
+      toast(`已加入同步队列（${data.count}）`);
+      go("nodes");
+    } catch (error) { toast(error.message, false); }
+  };
 }
 const CRON_FIELDS = [
   { label: "分钟", unit: "分钟", min: 0, max: 59 },
@@ -871,16 +1489,15 @@ function bindCronEditor() {
 }
 function taskDialog(task = {}) {
   const [num, unit] = splitInterval(task.interval_sec);
-  const projects = state.cache.projects || [];
   const envs = state.cache.envs || [];
   const nodes = state.cache.nodes || [];
   const others = (state.cache.tasks || []).filter((item) => item.id !== task.id);
   modal(`<h3>${task.id ? "编辑任务" : "新建任务"}</h3>
     <label class="field"><span>名称</span><input id="name" value="${esc(task.name || "")}"></label>
     <label class="field"><span>说明</span><input id="description" value="${esc(task.description || "")}"></label>
-    <div class="row"><label class="field" style="flex:1"><span>项目</span><select id="project_id">${options(projects, task.project_id)}</select></label>
-    <label class="field" style="flex:1"><span>环境</span><select id="env_id">${options(envs, task.env_id, "跟随项目")}</select></label></div>
-    <label class="field"><span>命令。工作目录是项目的工作路径，python 会优先用所选环境</span><input id="command" value="${esc(task.command || "python main.py")}"></label>
+    <label class="field"><span>环境</span><select id="env_id">${options(envs, task.env_id, "不指定")}</select></label>
+    <label class="field"><span>工作目录</span><input id="workdir" value="${esc(task.workdir || "")}" placeholder="本机填本机路径；远程可留空，使用节点的远程目录"></label>
+    <label class="field"><span>命令。本机优先用所选环境；远程节点上，以 python 或 python3 开头的命令会换成该节点的 Python 命令</span><input id="command" value="${esc(task.command || "python main.py")}"></label>
     <div class="row"><label class="field"><span>调度</span><select id="schedule_type">${scheduleOptions(task.schedule_type || "manual")}</select></label>
     <label class="field" id="interval-box"><span>间隔</span><span class="row"><input id="interval_num" type="number" value="${num}" style="width:90px"><select id="interval_unit"><option value="1" ${unit === 1 ? "selected" : ""}>秒</option><option value="60" ${unit === 60 ? "selected" : ""}>分钟</option><option value="3600" ${unit === 3600 ? "selected" : ""}>小时</option><option value="86400" ${unit === 86400 ? "selected" : ""}>天</option></select></span></label></div>
     ${cronEditor(task.cron_expr || "0 9 * * 1-5")}
@@ -888,8 +1505,8 @@ function taskDialog(task = {}) {
     <label class="field"><span>依赖任务，按住 Ctrl 多选。依赖的最近一次必须成功</span><select id="depends_on" multiple size="4">${others.map((item) => `<option value="${item.id}" ${(task.depends_on || []).includes(item.id) ? "selected" : ""}>${esc(item.name)}</option>`).join("")}</select></label>
     <div class="row"><label class="field"><span>超时秒，0 为不限制</span><input id="timeout_sec" type="number" value="${task.timeout_sec || 0}"></label>
     <label class="field"><span>失败重试</span><input id="retry" type="number" value="${task.retry || 0}"></label>
-    <label class="field"><span>最大并发</span><input id="max_instances" type="number" value="${task.max_instances || 1}"></label>
-    <label class="field"><span>节点</span><select id="node_id">${options(nodes, task.node_id, "本机")}</select></label></div>
+    <label class="field"><span>最大并发</span><input id="max_instances" type="number" value="${task.max_instances || 1}"></label></div>
+    <label class="field"><span>调度节点</span><select id="node_id">${nodeOptions(nodes, task.node_id)}</select><span>选本机则在当前服务器执行。选其他节点后，用该节点的账号和端口，通过 SSH 在那台服务器上执行。</span></label>
     <label class="row"><input type="checkbox" id="enabled" ${task.enabled !== 0 ? "checked" : ""}> 启用</label>
     <div class="actions"><button class="btn ghost" id="cancel">取消</button><button class="btn primary" id="save">保存</button></div>`);
   document.getElementById("cancel").onclick = closeModal;
@@ -904,7 +1521,7 @@ function taskDialog(task = {}) {
   bindCronEditor();
   document.getElementById("save").onclick = async () => {
     const depends = [...document.getElementById("depends_on").selectedOptions].map((item) => Number(item.value));
-    const body = { name: val("name"), description: val("description"), project_id: val("project_id") || null, env_id: val("env_id") || null, command: val("command"), schedule_type: val("schedule_type"), interval_sec: Number(val("interval_num") || 0) * Number(val("interval_unit") || 1), cron_expr: val("cron_expr"), run_at: val("run_at"), depends_on: depends, timeout_sec: Number(val("timeout_sec") || 0), retry: Number(val("retry") || 0), max_instances: Number(val("max_instances") || 1), node_id: val("node_id") || null, enabled: checked("enabled") };
+    const body = { name: val("name"), description: val("description"), workdir: val("workdir"), env_id: val("env_id") || null, command: val("command"), schedule_type: val("schedule_type"), interval_sec: Number(val("interval_num") || 0) * Number(val("interval_unit") || 1), cron_expr: val("cron_expr"), run_at: val("run_at"), depends_on: depends, timeout_sec: Number(val("timeout_sec") || 0), retry: Number(val("retry") || 0), max_instances: Number(val("max_instances") || 1), node_id: val("node_id") || null, enabled: checked("enabled") };
     try {
       await api(task.id ? `/api/tasks/${task.id}` : "/api/tasks", { method: task.id ? "PUT" : "POST", body });
       closeModal(); toast("任务已保存"); go("tasks");
@@ -1060,7 +1677,7 @@ async function projectFiles(id) {
   state.openPath = "";
   state.fileReq = 0;
   document.getElementById("content").innerHTML = `
-    <div class="row" style="margin-bottom:10px"><button class="btn" id="back">返回</button><b>${esc(current?.name || "")}</b><input id="find" placeholder="搜索文件内容"><button class="btn" id="search">搜索</button><button class="btn" id="new">新建文件</button></div>
+    <div class="row" style="margin-bottom:10px"><button class="btn" id="back">返回</button><b>${esc(current?.name || "")}</b><input id="find" placeholder="搜索文件内容"><button class="btn" id="search">搜索</button><button class="btn create" id="new">新建文件</button></div>
     <div class="split"><div class="card tree" id="tree"></div><div class="card"><div class="row"><span id="filepath" class="muted">选择左侧文件</span><button class="btn primary" id="save">保存</button></div><div id="hits"></div><div class="codebox"><pre class="gutter" id="gutter">1</pre><textarea id="code" spellcheck="false"></textarea></div></div></div>`;
   const treeBox = document.getElementById("tree");
   treeBox.onclick = (event) => {
@@ -1305,9 +1922,9 @@ function pipDialog(id, projectId = null, draft = null) {
     } catch (error) { toast(error.message, false); }
   };
 }
-async function watchJob(id) {
+async function watchJob(id, page = "envs") {
   modal(`<h3>执行日志</h3><pre class="log" id="joblog"></pre><div class="actions"><button class="btn" id="close">关闭</button></div>`);
-  document.getElementById("close").onclick = () => { closeModal(); go("envs"); };
+  document.getElementById("close").onclick = () => { closeModal(); if (page) go(page); };
   const tick = async () => {
     const data = await api(`/api/jobs/${id}`);
     const box = document.getElementById("joblog");
@@ -1334,11 +1951,11 @@ function shellDialog(id) {
 async function workflowEditor(id) {
   const list = await api("/api/workflows");
   const wf = list.items.find((item) => item.id === id);
-  const [projects, envs] = await Promise.all([api("/api/projects"), api("/api/envs")]);
+  const envs = await api("/api/envs");
   state.wf = JSON.parse(JSON.stringify(wf));
-  state.links = { projects: projects.items, envs: envs.items };
+  state.links = { envs: envs.items };
   document.getElementById("content").innerHTML = `
-    <div class="row" style="margin-bottom:10px"><button class="btn" id="back">返回</button><input id="wname" value="${esc(wf.name)}" style="min-width:180px"><button class="btn" id="add">添加脚本节点</button><button class="btn primary" id="save">保存</button><button class="btn" id="run">运行</button></div>
+    <div class="row" style="margin-bottom:10px"><button class="btn" id="back">返回</button><input id="wname" value="${esc(wf.name)}" style="min-width:180px"><button class="btn create" id="add">添加脚本节点</button><button class="btn primary" id="save">保存</button><button class="btn primary" id="run">运行</button></div>
     <div class="split"><div><div class="canvas" id="canvas"></div><p class="muted" id="hint">先点右侧圆点，再点另一个节点左侧圆点，即可连线。没有连线的节点会并行执行。</p></div><div class="card" id="inspector"></div></div>
     <div class="card" style="margin-top:12px"><b>调度与外部调用</b>
       <div class="row"><select id="schedule_type">${scheduleOptions(wf.schedule_type || "manual")}</select>
@@ -1353,7 +1970,7 @@ async function workflowEditor(id) {
   applyFlowSchedule();
   bindCronEditor();
   document.getElementById("add").onclick = () => {
-    const node = { id: "n" + Math.random().toString(16).slice(2, 8), name: "脚本", x: 40 + state.wf.graph.nodes.length * 30, y: 50, project_id: projects.items[0]?.id || null, env_id: null, mode: "function", script: "main.py", entry: "main", command: "python main.py", timeout_sec: 60, args: [{ name: "name", source: "input", key: "name" }] };
+    const node = { id: "n" + Math.random().toString(16).slice(2, 8), name: "脚本", x: 40 + state.wf.graph.nodes.length * 30, y: 50, workdir: "", env_id: null, mode: "function", script: "main.py", entry: "main", command: "python main.py", timeout_sec: 60, args: [{ name: "name", source: "input", key: "name" }] };
     state.wf.graph.nodes.push(node); state.selected = node.id; drawFlow();
   };
   document.getElementById("save").onclick = saveWorkflow;
@@ -1400,8 +2017,8 @@ function inspect() {
   if (!node) { box.innerHTML = `<p class="muted">选中一个节点后，在这里配置入口函数和参数。</p>`; return; }
   box.innerHTML = `<h3>节点属性</h3>
     <label class="field"><span>名称</span><input id="n_name" value="${esc(node.name)}"></label>
-    <label class="field"><span>项目</span><select id="n_project">${options(state.links.projects, node.project_id)}</select></label>
-    <label class="field"><span>环境</span><select id="n_env">${options(state.links.envs, node.env_id, "跟随项目")}</select></label>
+    <label class="field"><span>工作目录</span><input id="n_workdir" value="${esc(node.workdir || "")}" placeholder="脚本所在目录，留空则用文件资源库目录"></label>
+    <label class="field"><span>环境</span><select id="n_env">${options(state.links.envs, node.env_id, "不指定")}</select></label>
     <label class="field"><span>启动方式</span><select id="n_mode"><option value="function" ${node.mode === "function" ? "selected" : ""}>函数包装运行</option><option value="command" ${node.mode !== "function" ? "selected" : ""}>直接运行命令</option></select></label>
     <label class="field"><span>脚本</span><input id="n_script" value="${esc(node.script || "")}"></label>
     <label class="field"><span>入口函数</span><input id="n_entry" value="${esc(node.entry || "main")}"></label>
@@ -1420,8 +2037,8 @@ function inspect() {
     });
   };
   drawArgs();
-  const write = () => { node.name = val("n_name"); node.project_id = val("n_project") || null; node.env_id = val("n_env") || null; node.mode = val("n_mode"); node.script = val("n_script"); node.entry = val("n_entry"); node.command = val("n_command"); node.timeout_sec = Number(val("n_timeout") || 0); drawFlow(); };
-  ["n_name", "n_project", "n_env", "n_mode", "n_script", "n_entry", "n_command", "n_timeout"].forEach((id) => document.getElementById(id).onchange = write);
+  const write = () => { node.name = val("n_name"); node.workdir = val("n_workdir"); node.env_id = val("n_env") || null; node.mode = val("n_mode"); node.script = val("n_script"); node.entry = val("n_entry"); node.command = val("n_command"); node.timeout_sec = Number(val("n_timeout") || 0); drawFlow(); };
+  ["n_name", "n_workdir", "n_env", "n_mode", "n_script", "n_entry", "n_command", "n_timeout"].forEach((id) => document.getElementById(id).onchange = write);
   document.getElementById("addarg").onclick = () => { node.args = node.args || []; node.args.push({ name: "param", source: "input", key: "param" }); drawArgs(); };
   document.getElementById("delnode").onclick = () => { state.wf.graph.nodes = state.wf.graph.nodes.filter((item) => item.id !== node.id); state.wf.graph.edges = state.wf.graph.edges.filter((item) => item.from !== node.id && item.to !== node.id); state.selected = null; drawFlow(); };
 }
@@ -1483,7 +2100,7 @@ function userDialog(user) {
     <label class="field"><span>用户名</span><input id="username" value="${esc(user?.username || "")}"></label>
     <label class="field"><span>密码${user ? "，留空不修改" : ""}</span><input id="password" type="password"></label>
     <label class="field"><span>角色</span><select id="role"><option value="user" ${user?.role !== "admin" ? "selected" : ""}>普通用户</option><option value="admin" ${user?.role === "admin" ? "selected" : ""}>管理员</option></select></label>
-    <div class="field"><span>页面权限</span>${pages.map((page) => `<label class="row"><input type="checkbox" value="${page.id}" ${(user ? user.permissions : ["dashboard", "tasks", "projects", "logs", "assistant"]).includes(page.id) ? "checked" : ""}> ${esc(page.label)}</label>`).join("")}</div>
+    <div class="field"><span>页面权限</span>${pages.map((page) => `<label class="row"><input type="checkbox" value="${page.id}" ${(user ? user.permissions : ["dashboard", "tasks", "files", "logs", "assistant"]).includes(page.id) ? "checked" : ""}> ${esc(page.label)}</label>`).join("")}</div>
     <div class="actions"><button class="btn ghost" id="cancel">取消</button><button class="btn primary" id="save">保存</button></div>`);
   document.getElementById("cancel").onclick = closeModal;
   document.getElementById("save").onclick = async () => {
@@ -1496,7 +2113,7 @@ function userDialog(user) {
   };
 }
 
-async function boot() {
+async function boot(forceHome = false) {
   document.documentElement.classList.toggle("dark", localStorage.getItem("st-theme") === "dark");
   try {
     const data = await api("/api/me");
@@ -1507,7 +2124,7 @@ async function boot() {
       if (settings?.theme === "dark") document.documentElement.classList.add("dark");
     }
     shell();
-    const remembered = pageFromHash();
+    const remembered = forceHome ? "" : pageFromHash();
     const start = remembered && state.me.permissions.includes(remembered)
       ? remembered
       : (state.me.permissions.includes("dashboard") ? "dashboard" : state.me.permissions[0]);

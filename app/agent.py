@@ -28,9 +28,9 @@ def _request(method, url, payload=None, timeout=30):
         return json.loads(body.decode("utf-8"))
 
 
-def _download(master, token, project_id, updated_at, cache: Path):
+def _download(master, token, project_id, updated_at, cache: Path, force=False):
     stamp = cache / ".stamp"
-    if stamp.exists() and stamp.read_text(encoding="utf-8").strip() == (updated_at or "") and any(cache.iterdir()):
+    if not force and stamp.exists() and stamp.read_text(encoding="utf-8").strip() == (updated_at or "") and any(cache.iterdir()):
         return
     url = f"{master}/api/agent/bundle/{project_id}?token={token}"
     with urllib.request.urlopen(url, timeout=120) as resp:
@@ -50,6 +50,23 @@ def _download(master, token, project_id, updated_at, cache: Path):
                 raise ValueError("项目压缩包路径非法")
         archive.extractall(cache)
     stamp.write_text(updated_at or "", encoding="utf-8")
+
+
+def _sync_project(master, token, sync, cache_root):
+    try:
+        cache = cache_root / str(sync["project_id"])
+        _download(master, token, sync["project_id"], sync.get("updated_at") or "", cache, force=True)
+        status, message = "success", "已同步 " + (sync.get("project_name") or "")
+    except Exception as exc:  # noqa: BLE001 - 同步失败要回报主控
+        status, message = "failed", str(exc)
+    try:
+        _request(
+            "POST",
+            f"{master}/api/agent/sync",
+            {"token": token, "sync_id": sync.get("sync_id"), "status": status, "message": message},
+        )
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError, json.JSONDecodeError):
+        pass
 
 
 def _run(master, token, job, cwd):
@@ -124,6 +141,10 @@ def serve(master, token, name):
                 {"token": token, "name": name, "platform": platform, "host": host, "cpu": stat["cpu"], "mem": stat["mem"], "disk": stat["disk"]},
             )
             data = _request("POST", f"{master}/api/agent/poll", {"token": token})
+            sync = data.get("sync")
+            if sync:
+                _sync_project(master, token, sync, cache_root)
+                continue
             job = data.get("job")
             if not job:
                 time.sleep(2)
