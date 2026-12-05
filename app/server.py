@@ -629,6 +629,7 @@ def dashboard(h):
         if user["role"] == "admin" or row.get("task_id") in task_ids or row.get("workflow_id"):
             if user["role"] != "admin" and row.get("task_id") and row["task_id"] not in task_ids:
                 continue
+            _annotate_duration(row)
             recent.append(row)
             if len(recent) >= 8:
                 break
@@ -1662,6 +1663,18 @@ def _parse_run_time(value):
     return text
 
 
+def _annotate_duration(row):
+    start = row.get("started_at") or row.get("created_at")
+    finished = row.get("finished_at")
+    if finished:
+        row["duration_ms"] = db.elapsed_ms(start, finished)
+    elif row.get("status") == "running" and start:
+        row["duration_ms"] = db.elapsed_ms(start)
+    else:
+        row["duration_ms"] = None
+    return row
+
+
 def list_runs(h):
     h.require("logs")
     status = h.q("status").strip()
@@ -1739,6 +1752,8 @@ def list_runs(h):
             LIMIT ? OFFSET ?""",
         args + [page_size, offset],
     )
+    for row in items:
+        _annotate_duration(row)
     h.send_json({
         "ok": True,
         "items": items,
@@ -1754,6 +1769,7 @@ def get_run(h, id):
     row = db.one("SELECT r.*, t.name AS task_name, w.name AS workflow_name FROM runs r LEFT JOIN tasks t ON t.id=r.task_id LEFT JOIN workflows w ON w.id=r.workflow_id WHERE r.id=?", (int(id),))
     if not row:
         raise engine.AppError("记录不存在", 404)
+    _annotate_duration(row)
     h.send_json({"ok": True, "item": row})
 
 

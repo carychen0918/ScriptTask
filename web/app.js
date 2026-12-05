@@ -655,8 +655,10 @@ const PAGES = {
 function parseStamp(value) {
   const text = String(value || "").trim();
   if (!text) return NaN;
-  // Support both "YYYY-MM-DD HH:MM:SS" and "...SS.mmm".
-  return Date.parse(text.replace(" ", "T"));
+  const match = text.match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?/);
+  if (!match) return Date.parse(text);
+  const fraction = (match[7] || "0").padEnd(3, "0").slice(0, 3);
+  return new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]), Number(match[4]), Number(match[5]), Number(match[6]), Number(fraction)).getTime();
 }
 function formatDuration(ms) {
   const total = Math.max(0, Math.round(Number(ms) || 0));
@@ -680,11 +682,15 @@ function spent(start, end) {
 }
 function runDuration(row) {
   if (!row) return "";
+  // duration_ms is computed on the server with the same clock that wrote
+  // started_at. Comparing that stamp to Date.now() shifts by the timezone.
+  if (row.duration_ms !== null && row.duration_ms !== undefined && row.duration_ms !== "") {
+    const ms = Number(row.duration_ms);
+    if (Number.isFinite(ms) && ms >= 0) return formatDuration(ms);
+  }
   const start = row.started_at || row.created_at;
-  if (!start) return "";
-  if (row.finished_at) return spent(start, row.finished_at);
-  if (row.status === "running") return spent(start, Date.now());
-  return "";
+  if (!start || !row.finished_at) return "";
+  return spent(start, row.finished_at);
 }
 function uptimeText(sec) {
   const value = Number(sec) || 0;

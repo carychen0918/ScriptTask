@@ -33,6 +33,40 @@ def now():
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
 
 
+def parse_stamp(value):
+    text = str(value or "").strip().replace("T", " ", 1)
+    if len(text) < 19:
+        return None
+    try:
+        base = datetime.strptime(text[:19], "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return None
+    frac = text[20:26] if len(text) > 20 and text[19] == "." else ""
+    digits = "".join(ch for ch in frac if ch.isdigit())[:6]
+    if digits:
+        base = base.replace(microsecond=int(digits.ljust(6, "0")))
+    return base
+
+
+def elapsed_ms(start, end=None):
+    """Elapsed milliseconds between two server timestamps.
+
+    Both values are naive wall-clock strings from now(). Passing no end
+    uses datetime.now(), the same clock, so a browser timezone cannot
+    add or remove hours.
+    """
+    start_dt = parse_stamp(start)
+    if start_dt is None:
+        return None
+    end_dt = datetime.now() if end is None else parse_stamp(end)
+    if end_dt is None:
+        return None
+    delta = (end_dt - start_dt).total_seconds()
+    if delta < 0:
+        return None
+    return int(round(delta * 1000))
+
+
 def loads(text, fallback):
     if not text:
         return fallback

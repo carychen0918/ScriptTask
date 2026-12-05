@@ -2,6 +2,7 @@
 
 import json
 import os
+import socket
 import subprocess
 import sys
 import threading
@@ -58,9 +59,41 @@ def _open_window(url):
     webbrowser.open(url)
 
 
-def _healthy(port):
+def _lan_ip():
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/health", timeout=0.8) as resp:
+        sock.connect(("8.8.8.8", 80))
+        ip = sock.getsockname()[0]
+    except OSError:
+        ip = ""
+    finally:
+        sock.close()
+    if ip and not ip.startswith("127."):
+        return ip
+    return "127.0.0.1"
+
+
+def _listen_host(argv):
+    chosen = _arg(argv, "--host") or os.environ.get("SCRIPTTASK_HOST", "").strip()
+    if chosen:
+        return chosen
+    return _lan_ip()
+
+
+def _listen_port(argv):
+    raw = _arg(argv, "--port") or os.environ.get("SCRIPTTASK_PORT", "").strip() or "8731"
+    return int(raw)
+
+
+def _page_host(bind_host):
+    if bind_host in {"0.0.0.0", "::", ""}:
+        return _lan_ip()
+    return bind_host
+
+
+def _healthy(host, port):
+    try:
+        with urllib.request.urlopen(f"http://{host}:{port}/api/health", timeout=0.8) as resp:
             return resp.status == 200
     except Exception:
         return False
@@ -89,13 +122,14 @@ def main(argv=None):
         serve(master, token, name)
         return 0
 
-    host = _arg(argv, "--host") or "127.0.0.1"
-    port = int(_arg(argv, "--port") or "8731")
+    host = _listen_host(argv)
+    port = _listen_port(argv)
     no_window = "--no-window" in argv
     existing = _read_instance()
-    if existing and _healthy(existing.get("port", 0)):
+    existing_host = (existing or {}).get("host") or host
+    if existing and (_healthy(existing_host, existing.get("port", 0)) or _healthy("127.0.0.1", existing.get("port", 0))):
         if not no_window:
-            _open_window(f"http://127.0.0.1:{existing['port']}/")
+            _open_window(f"http://{_page_host(existing_host)}:{existing['port']}/")
         return 0
 
     try:
@@ -120,10 +154,10 @@ def main(argv=None):
     Runtime.port = port
     Runtime.httpd = httpd
     DATA.mkdir(parents=True, exist_ok=True)
-    (DATA / "instance.json").write_text(json.dumps({"pid": os.getpid(), "port": port}), encoding="utf-8")
+    (DATA / "instance.json").write_text(json.dumps({"pid": os.getpid(), "host": host, "port": port}), encoding="utf-8")
     thread = threading.Thread(target=httpd.serve_forever, name="http", daemon=True)
     thread.start()
-    url = f"http://127.0.0.1:{port}/"
+    url = f"http://{_page_host(host)}:{port}/"
     stopped = threading.Event()
 
     def stop():
