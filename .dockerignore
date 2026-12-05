@@ -1,0 +1,7 @@
+data
+dist
+build
+.git
+**/__pycache__
+*.exe
+installer_stage/ScriptTask.zip
