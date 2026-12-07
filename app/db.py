@@ -369,6 +369,7 @@ def _migrate(con):
     _add_column(con, "worker_nodes", "file_sync_at", "TEXT")
     _add_column(con, "worker_nodes", "file_sync_status", "TEXT DEFAULT ''")
     _add_column(con, "tasks", "workdir", "TEXT DEFAULT ''")
+    _add_column(con, "tasks", "silent_timeout_sec", "INTEGER DEFAULT 0")
     con.execute(
         """CREATE TABLE IF NOT EXISTS file_libraries (
             id INTEGER PRIMARY KEY,

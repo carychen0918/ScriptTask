@@ -42,6 +42,17 @@ _FAILURE_RULES = [
 ]
 
 
+# 错误级别的日志行：脚本重试后仍失败，自己已经判定调用失败。
+_ERROR_LINE = re.compile(r"(?:\[(?:ERROR|FATAL|CRITICAL|错误|致命)\]|(?<![A-Za-z])(?:ERROR|FATAL|CRITICAL)\s*[:：])")
+
+
+def _errline_reason(line):
+    text = line.strip()
+    if len(text) > 120:
+        text = text[:120] + "…"
+    return f"日志报错：{text}"
+
+
 def detect_log_failure(text):
     """日志里检测到明确失败信号时返回原因，否则返回 None。"""
     if not text:
@@ -54,6 +65,9 @@ def detect_log_failure(text):
         if kind == "traceback":
             return "日志中检测到脚本抛出异常（Traceback）"
         return f"日志中检测到接口返回 HTTP {match.group(1)}"
+    for line in sample.splitlines():
+        if _ERROR_LINE.search(line):
+            return _errline_reason(line)
     return None
 
 
@@ -398,6 +412,7 @@ def _local_task(run_id, task_id, attempt):
         cwd,
         build_environ(env_row),
         int(task.get("timeout_sec") or 0),
+        int(task.get("silent_timeout_sec") or 0),
     )
     finish_run(run_id, status, code, error)
     _finish_task_attempt(task, status, error, attempt)
@@ -466,7 +481,7 @@ def _remote_task(run_id, task_id, attempt):
     _finish_task_attempt(task, status, error, attempt)
 
 
-def execute_command(run_id, command, cwd, environ, timeout_sec):
+def execute_command(run_id, command, cwd, environ, timeout_sec, silent_timeout_sec=0):
     path = log_file(run_id)
     db.execute("UPDATE runs SET status=?, started_at=?, log_path=? WHERE id=?", ("running", db.now(), str(path), run_id))
     if not command or not str(command).strip():
@@ -502,7 +517,26 @@ def execute_command(run_id, command, cwd, environ, timeout_sec):
         timer.daemon = True
         timer.start()
     done_marker = {"value": False}
+    fatal = {"value": None}
+    silent = {"value": False}
     tail = ""
+    silent_minutes = silent_timeout_sec // 60
+    silent_label = f"{silent_minutes} 分钟" if silent_minutes else f"{silent_timeout_sec} 秒"
+    lines = queue.Queue()
+
+    def reader():
+        try:
+            while True:
+                chunk = proc.stdout.readline()
+                if not chunk:
+                    break
+                lines.put(chunk)
+        except (OSError, ValueError):
+            pass
+        finally:
+            lines.put(None)
+
+    threading.Thread(target=reader, daemon=True).start()
     try:
         with path.open("w", encoding="utf-8", errors="replace") as handle:
             while True:
@@ -510,16 +544,33 @@ def execute_command(run_id, command, cwd, environ, timeout_sec):
                     stopped["value"] = True
                     system.kill_tree(proc.pid)
                     break
-                chunk = proc.stdout.readline()
-                if not chunk:
+                try:
+                    chunk = lines.get(timeout=silent_timeout_sec) if silent_timeout_sec > 0 else lines.get()
+                except queue.Empty:
+                    # 长时间没有任何输出：脚本疑似卡死，停止进程。
+                    silent["value"] = True
+                    handle.write(f"\n[调度器] 超过{silent_label}没有日志输出，疑似卡死，已自动停止进程\n")
+                    handle.flush()
+                    system.kill_tree(proc.pid)
+                    break
+                if chunk is None:
                     break
                 text = chunk.decode("utf-8", "replace")
                 handle.write(text)
                 handle.flush()
+                # 错误级别的日志行：脚本已判定调用失败，立即停止进程。
+                if _ERROR_LINE.search(text):
+                    fatal["value"] = _errline_reason(text)
+                    handle.write("\n[调度器] 检测到错误日志，已自动停止进程\n")
+                    handle.flush()
+                    system.kill_tree(proc.pid)
+                    break
                 # 脚本明确打印完成标记：接口调用已结束，立即停止进程树。
                 tail = (tail + text)[-4000:]
                 if DONE_MARKER in tail:
                     done_marker["value"] = True
+                    handle.write("\n[调度器] 检测到完成标记，已自动停止进程\n")
+                    handle.flush()
                     system.kill_tree(proc.pid)
                     break
         code = proc.wait()
@@ -536,6 +587,10 @@ def execute_command(run_id, command, cwd, environ, timeout_sec):
         return "failed", code, f"超时（{timeout_sec} 秒）"
     if stopped["value"]:
         return "stopped", code, "已手动停止"
+    if silent["value"]:
+        return "failed", code, f"超过{silent_label}没有日志输出，疑似卡死"
+    if fatal["value"]:
+        return "failed", code, fatal["value"]
     if done_marker["value"]:
         # 完成标记触发的结束不按退出码判断，只看日志里有没有失败信号。
         failure = detect_log_failure(_log_tail(path))
@@ -564,6 +619,9 @@ def stop_run(run_id):
     if run["status"] == "queued":
         finish_run(run_id, "stopped", error="排队时已取消")
         _cancels.discard(run_id)
+    else:
+        # 立即把记录标记为已停止，界面不用等执行线程收尾。
+        db.execute("UPDATE runs SET status='stopped', error='已手动停止', finished_at=? WHERE id=?", (db.now(), run_id))
 
 
 def poll_job(token):

@@ -287,7 +287,7 @@ const PAGES = {
           <button class="btn primary" id="filter">查询</button>
           <button class="btn" id="reset-query">重置查询</button>
         </div>
-        <div class="query-actions"><button class="btn create" id="create">新建任务</button></div>
+        <div class="query-actions"><button class="btn danger" id="delete-tasks" disabled>删除</button><button class="btn create" id="create">新建任务</button></div>
       </div>
       ${taskListCard(visible)}`;
     const scroller = document.querySelector(".list-scroll");
@@ -430,7 +430,7 @@ const PAGES = {
     const rows = data.items.map((row, index) => [
       `<input class="log-pick" type="checkbox" value="${row.id}">`,
       (state.logPage - 1) * pageSizeValue + index + 1,
-      esc(row.task_name || row.workflow_name || ""), esc(row.node_name || "本机"), esc(row.trigger || ""), pill(row.status), esc(row.started_at || row.created_at || "—"),
+      esc(row.task_name || row.workflow_name || ""), esc(row.node_name || "本机"), esc(row.trigger || ""), pill(row.status), esc(stampShort(row.started_at || row.created_at) || "—"),
       esc(runDuration(row) || "—"),
       `<div class="ops"><button class="btn small" data-log="${row.id}">日志</button> ${row.status === "running" || row.status === "queued" ? `<button class="btn small danger" data-stop="${row.id}">停止</button>` : ""} <a class="btn small" href="/api/runs/${row.id}/log?download=1">下载</a></div>`
     ]);
@@ -445,7 +445,7 @@ const PAGES = {
         </div>
         <div class="query-actions"><button class="btn danger" id="delete-logs" disabled>删除</button></div>
       </div>
-      ${listCard(rows.length ? table([`<input type="checkbox" id="log-all" title="全选当前页">`, "序号", "对象", "归属节点", "触发", "状态", "开始时间", "时长", "操作"], rows) : `<p class="muted list-empty">这里还是空的。</p>`, state.logPage, totalPages, total)}`;
+      ${listCard(rows.length ? table([`<input type="checkbox" id="log-all" title="全选当前页">`, "序号", "对象", "归属节点", "触发", "状态", "开始时间", "运行时长", "操作"], rows) : `<p class="muted list-empty">这里还是空的。</p>`, state.logPage, totalPages, total)}`;
     const scroller = document.querySelector(".list-scroll");
     if (scroller) scroller.scrollTop = kept;
     const applyFilter = (resetPage = true) => {
@@ -502,7 +502,20 @@ const PAGES = {
       }
     };
     document.querySelectorAll("[data-log]").forEach((button) => button.onclick = () => showLog(button.dataset.log));
-    document.querySelectorAll("[data-stop]").forEach((button) => button.onclick = async () => { await api(`/api/runs/${button.dataset.stop}/stop`, { method: "POST", body: {} }); go("logs"); });
+    document.querySelectorAll("[data-stop]").forEach((button) => button.onclick = async () => {
+      const id = button.dataset.stop;
+      // 点击瞬间把这一行改为已停止，不等接口和整页刷新。
+      const tr = button.closest("tr");
+      if (tr && tr.cells.length >= 6) tr.cells[5].innerHTML = pill("stopped");
+      button.remove();
+      try {
+        await api(`/api/runs/${id}/stop`, { method: "POST", body: {} });
+        toast("已停止");
+      } catch (error) {
+        toast(error.message, false);
+        go("logs");
+      }
+    });
   },
   async files() {
     if (state.editing?.type === "library") return libraryBrowser(state.editing.id);
@@ -515,7 +528,7 @@ const PAGES = {
       `<div class="ops"><button class="btn small" data-open-lib="${item.id}">查看</button> <button class="btn small" data-sync-lib="${item.id}">同步</button> <button class="btn small" data-edit-lib="${item.id}">编辑</button> <button class="btn small danger" data-del-lib="${item.id}">删除</button></div>`
     ]);
     document.getElementById("content").innerHTML = `
-      <div class="query-bar"><div class="query-actions"><button class="btn create" id="create">新增资源库</button></div></div>
+      <div class="query-bar"><div class="query-filters">${refreshSelect()}<button class="btn primary" id="filter">查询</button></div><div class="query-actions"><button class="btn create" id="create">新增资源库</button></div></div>
       ${pagedCard("files", ["名称", "目录", "最近同步", "操作"], rows)}
       <p class="muted">新增时填写名称并选择本机目录。查看时可在线编辑、新建文件和文件夹。同步时再选择要推送到哪些节点，发送的是该目录的全部文件。</p>`;
     document.getElementById("create").onclick = () => libraryDialog();
@@ -525,14 +538,8 @@ const PAGES = {
     document.querySelectorAll("[data-del-lib]").forEach((button) => button.onclick = async () => {
       if (await confirmBox("删除这个资源库记录？磁盘上的目录不会被删掉。")) { await api(`/api/libraries/${button.dataset.delLib}`, { method: "DELETE" }); go("files"); }
     });
-    bindPager((value, totalPages) => {
-      state.listPage = state.listPage || {};
-      const current = Number(state.listPage.files) || 1;
-      if (value === "prev") state.listPage.files = Math.max(1, current - 1);
-      else if (value === "next") state.listPage.files = Math.min(totalPages, current + 1);
-      else state.listPage.files = Number(value) || 1;
-      PAGES.files();
-    });
+    document.getElementById("filter").onclick = () => PAGES.files();
+    bindListPager("files", () => PAGES.files());
   },
   async vars() {
     const data = await api("/api/vars");
@@ -652,6 +659,9 @@ const PAGES = {
   },
 };
 
+function stampShort(value) {
+  return String(value || "").replace("T", " ").slice(0, 19);
+}
 function parseStamp(value) {
   const text = String(value || "").trim();
   if (!text) return NaN;
@@ -761,10 +771,10 @@ function dashTasks(data) {
   const recent = (data.recent || []).map((row) => {
     const name = row.task_id ? `<button class="linkish" data-open-task="${row.task_id}" data-task-label="${esc(row.task_name || "")}">${esc(row.task_name || "任务")}</button>` : esc(row.workflow_name || "流程");
     const cost = runDuration(row);
-    return `<div class="dist"><div>${name}<div class="muted">${esc(row.started_at || row.created_at || "")}${cost ? ` · ${esc(cost)}` : ""}</div></div><div class="row">${pill(row.status)}${row.id ? `<button class="linkish" data-log="${row.id}">日志</button>` : ""}</div></div>`;
+    return `<div class="dist"><div>${name}<div class="muted">${esc(stampShort(row.started_at || row.created_at))}${cost ? ` · ${esc(cost)}` : ""}</div></div><div class="row">${pill(row.status)}${row.id ? `<button class="linkish" data-log="${row.id}">日志</button>` : ""}</div></div>`;
   }).join("") || `<p class="muted">还没有执行记录。</p>`;
   const upcoming = (data.upcoming || []).length ? data.upcoming.map((row) => `<div class="dist"><button class="linkish" data-open-task="${row.id}" data-task-label="${esc(row.name)}">${esc(row.name)}</button><span class="muted">${esc(row.next_run_at)}</span></div>`).join("") : `<p class="muted">没有排期。手动任务不会自动跑。</p>`;
-  return `<section class="board"><b>任务状态分布</b><div class="muted">当前任务状态</div><div class="split-2" style="margin-top:12px">${kpi("green", data.counts.enabled, "运行中")}${kpi("orange", paused, "已暂停")}</div></section>
+  return `<section class="board"><b>任务状态分布</b><div class="muted">当前任务状态</div><div class="split-2" style="margin-top:12px">${kpi("green", data.counts.enabled, "已启用")}${kpi("orange", paused, "已停止")}</div></section>
     <div class="trio" style="margin-top:12px">
       <section class="board"><b>最近执行</b><div class="muted">最新的任务执行记录</div><div class="stack">${recent}</div></section>
       <section class="board"><b>节点任务分布</b><div class="muted">按调度节点统计</div><div class="stack">${distList((data.groups || {}).nodes || [], "green")}</div></section>
@@ -1050,6 +1060,7 @@ function taskTable(items, start = 0) {
   const rows = items.map((item, index) => {
     const nodeLabel = item.node_id ? (item.node_name || "节点") : "本机";
     return [
+      `<input class="task-pick" type="checkbox" value="${item.id}">`,
       start + index + 1,
       esc(item.name),
       esc(item.script_path || item.workdir || "默认目录"),
@@ -1058,24 +1069,103 @@ function taskTable(items, start = 0) {
       esc(nodeLabel),
       `<span class="nowrap">${esc((item.created_at || "").slice(0, 19))}</span>`,
       `<span class="nowrap">${esc((item.next_run_at || "—").replace("T", " ").slice(0, 19))}</span>`,
-      item.enabled ? pill(item.last_status) : `<span class="pill">已暂停</span>`,
+      item.enabled || item.active ? pill("running") : `<span class="pill">已停止</span>`,
       `<div class="ops">
-        <button class="btn small primary" data-run="${item.id}">运行</button>
+        <button class="btn small primary" data-run="${item.id}">运行一次</button>
         <button class="btn small" data-edit="${item.id}">编辑</button>
-        <button class="btn small" data-toggle="${item.id}">${item.enabled ? "暂停" : "启用"}</button>
+        <button class="btn small" data-toggle="${item.id}">${item.enabled ? "停止" : "启用"}</button>
         <button class="btn small danger" data-del="${item.id}">删除</button>
       </div>`,
     ];
   });
-  return table(["序号", "任务", "工作目录", "环境", "调度", "调度节点", "创建时间", "下次执行", "状态", "操作"], rows);
+  return table([`<input type="checkbox" id="task-all" title="全选当前页">`, "序号", "任务", "工作目录", "环境", "调度", "调度节点", "创建时间", "下次执行", "状态", "操作"], rows);
+}
+function paintTaskStatus(button, item) {
+  const tr = button.closest("tr");
+  if (tr && tr.cells.length >= 10) {
+    tr.cells[9].innerHTML = item.enabled || item.active ? pill("running") : `<span class="pill">已停止</span>`;
+  }
+}
+function paintTaskRow(button, item) {
+  const tr = button.closest("tr");
+  if (tr && tr.cells.length >= 10) {
+    tr.cells[8].innerHTML = `<span class="nowrap">${esc((item.next_run_at || "—").replace("T", " ").slice(0, 19))}</span>`;
+  }
+  paintTaskStatus(button, item);
+  button.textContent = item.enabled ? "停止" : "启用";
+}
+async function watchTaskRun(item, runId) {
+  try {
+    const detail = await api(`/api/runs/${runId}`);
+    const status = detail.item?.status;
+    if (status === "running" || status === "queued") {
+      setTimeout(() => watchTaskRun(item, runId), 2000);
+      return;
+    }
+  } catch { /* 查询失败也按结束处理 */ }
+  item.active = false;
+  const button = document.querySelector(`[data-run="${item.id}"]`);
+  if (button) paintTaskStatus(button, item);
 }
 function bindTasks() {
-  document.querySelectorAll("[data-run]").forEach((button) => button.onclick = async () => { const data = await api(`/api/tasks/${button.dataset.run}/run`, { method: "POST", body: {} }); toast("已开始，记录 " + data.run_id); showLog(data.run_id); });
+  document.querySelectorAll("[data-run]").forEach((button) => button.onclick = async () => {
+    const data = await api(`/api/tasks/${button.dataset.run}/run`, { method: "POST", body: {} });
+    const item = (state.taskItems || []).find((row) => row.id === Number(button.dataset.run));
+    if (item) {
+      item.active = true;
+      paintTaskStatus(button, item);
+      watchTaskRun(item, data.run_id);
+    }
+    // 不弹日志窗口，只看状态变化；日志到记录列表查看。
+    toast("已开始，记录 " + data.run_id);
+  });
   document.querySelectorAll("[data-runs]").forEach((button) => button.onclick = () => openTaskRuns(button.dataset.runs, button.dataset.taskLabel));
   document.querySelectorAll("[data-log]").forEach((button) => button.onclick = () => showLog(button.dataset.log));
   document.querySelectorAll("[data-edit]").forEach((button) => button.onclick = () => taskDialog(state.taskItems.find((item) => item.id === Number(button.dataset.edit))));
-  document.querySelectorAll("[data-toggle]").forEach((button) => button.onclick = async () => { await api(`/api/tasks/${button.dataset.toggle}/toggle`, { method: "POST", body: {} }); go("tasks"); });
+  document.querySelectorAll("[data-toggle]").forEach((button) => button.onclick = async () => {
+    const id = Number(button.dataset.toggle);
+    const item = (state.taskItems || []).find((row) => row.id === id);
+    if (!item) {
+      await api(`/api/tasks/${id}/toggle`, { method: "POST", body: {} });
+      return go("tasks");
+    }
+    // 点击瞬间更新状态，不等接口返回；失败再回退。
+    const before = { enabled: item.enabled, next_run_at: item.next_run_at };
+    item.enabled = item.enabled ? 0 : 1;
+    paintTaskRow(button, item);
+    button.disabled = true;
+    try {
+      const data = await api(`/api/tasks/${id}/toggle`, { method: "POST", body: {} });
+      item.enabled = data.enabled;
+      item.next_run_at = data.next_run_at || "";
+      paintTaskRow(button, item);
+      toast(item.enabled ? "已启用" : "已停止");
+    } catch (error) {
+      item.enabled = before.enabled;
+      item.next_run_at = before.next_run_at;
+      paintTaskRow(button, item);
+      toast(error.message, false);
+    } finally {
+      button.disabled = false;
+    }
+  });
   document.querySelectorAll("[data-del]").forEach((button) => button.onclick = async () => { if (await confirmBox("删除这个任务？它的执行记录和日志会一并删除。")) { await api(`/api/tasks/${button.dataset.del}`, { method: "DELETE" }); go("tasks"); } });
+  const bulk = document.getElementById("delete-tasks");
+  const picks = () => [...document.querySelectorAll(".task-pick")];
+  const chosen = () => picks().filter((box) => box.checked).map((box) => Number(box.value));
+  const syncBulk = () => { if (bulk) bulk.disabled = !chosen().length; };
+  const all = document.getElementById("task-all");
+  if (all) all.onchange = () => { picks().forEach((box) => { box.checked = all.checked; }); syncBulk(); };
+  picks().forEach((box) => box.onchange = syncBulk);
+  if (bulk) bulk.onclick = async () => {
+    const ids = chosen();
+    if (!ids.length) return;
+    if (await confirmBox(`删除选中的 ${ids.length} 个任务？它们的执行记录和日志会一并删除。`)) {
+      await api("/api/tasks/delete", { method: "POST", body: { ids } });
+      toast(`已删除 ${ids.length} 个任务`);
+      go("tasks");
+    }
+  };
 }
 function syncLines(syncs) {
   if (!syncs || !syncs.length) return `<span class="muted">尚未同步</span>`;
@@ -1510,6 +1600,7 @@ function taskDialog(task = {}) {
     <label class="field" id="once-box"><span>一次性时间，或间隔任务的首次时间</span><input id="run_at" type="datetime-local" value="${esc((task.run_at || "").replace(" ", "T").slice(0, 16))}"></label>
     <label class="field"><span>依赖任务，按住 Ctrl 多选。依赖的最近一次必须成功</span><select id="depends_on" multiple size="4">${others.map((item) => `<option value="${item.id}" ${(task.depends_on || []).includes(item.id) ? "selected" : ""}>${esc(item.name)}</option>`).join("")}</select></label>
     <div class="row"><label class="field"><span>超时秒，0 为不限制</span><input id="timeout_sec" type="number" value="${task.timeout_sec || 0}"></label>
+    <label class="field"><span>无输出停止（分钟），0 为不启用</span><input id="silent_timeout" type="number" value="${Math.round((task.silent_timeout_sec || 0) / 60)}"></label>
     <label class="field"><span>失败重试</span><input id="retry" type="number" value="${task.retry || 0}"></label>
     <label class="field"><span>最大并发</span><input id="max_instances" type="number" value="${task.max_instances || 1}"></label></div>
     <label class="field"><span>调度节点</span><select id="node_id">${nodeOptions(nodes, task.node_id)}</select><span>选本机则在当前服务器执行。选其他节点后，用该节点的账号和端口，通过 SSH 在那台服务器上执行。</span></label>
@@ -1527,7 +1618,7 @@ function taskDialog(task = {}) {
   bindCronEditor();
   document.getElementById("save").onclick = async () => {
     const depends = [...document.getElementById("depends_on").selectedOptions].map((item) => Number(item.value));
-    const body = { name: val("name"), description: val("description"), workdir: val("workdir"), env_id: val("env_id") || null, command: val("command"), schedule_type: val("schedule_type"), interval_sec: Number(val("interval_num") || 0) * Number(val("interval_unit") || 1), cron_expr: val("cron_expr"), run_at: val("run_at"), depends_on: depends, timeout_sec: Number(val("timeout_sec") || 0), retry: Number(val("retry") || 0), max_instances: Number(val("max_instances") || 1), node_id: val("node_id") || null, enabled: checked("enabled") };
+    const body = { name: val("name"), description: val("description"), workdir: val("workdir"), env_id: val("env_id") || null, command: val("command"), schedule_type: val("schedule_type"), interval_sec: Number(val("interval_num") || 0) * Number(val("interval_unit") || 1), cron_expr: val("cron_expr"), run_at: val("run_at"), depends_on: depends, timeout_sec: Number(val("timeout_sec") || 0), silent_timeout_sec: Math.max(0, Number(val("silent_timeout") || 0)) * 60, retry: Number(val("retry") || 0), max_instances: Number(val("max_instances") || 1), node_id: val("node_id") || null, enabled: checked("enabled") };
     try {
       await api(task.id ? `/api/tasks/${task.id}` : "/api/tasks", { method: task.id ? "PUT" : "POST", body });
       closeModal(); toast("任务已保存"); go("tasks");
@@ -2069,13 +2160,25 @@ async function loadHistory(id) {
   const data = await api(`/api/workflows/${id}/runs`);
   const box = document.getElementById("history");
   if (!box) return;
-  box.innerHTML = `<b>运行历史</b>` + table(["编号", "触发", "状态", "开始", "错误"], data.items.map((item) => [item.id, esc(item.trigger), pill(item.status), esc(item.started_at || ""), esc(item.error || "")]));
+  box.innerHTML = `<b>运行历史</b>` + table(["编号", "触发", "状态", "开始", "错误"], data.items.map((item) => [item.id, esc(item.trigger), pill(item.status), esc(stampShort(item.started_at)), esc(item.error || "")]));
 }
 async function showLog(id) {
-  modal(`<h3>执行日志 #${id}</h3><p class="muted" id="runmeta">加载中…</p><pre class="log" id="runlog"></pre><div class="actions"><button class="btn danger" id="stop">停止</button><button class="btn" id="close">关闭</button></div>`);
+  modal(`<h3>执行日志 #${id}</h3><p class="muted" id="runmeta">加载中…</p><pre class="log" id="runlog"></pre><div class="actions"><button class="btn" id="close">关闭</button></div>`, true);
+  const maskEl = document.querySelector("#modal .mask");
+  maskEl.classList.add("content-only");
+  document.querySelector("#modal .dialog").classList.add("logview");
+  // 只覆盖「任务名称」查询条下面的列表区；找不到列表时退回覆盖内容区。
+  const card = document.querySelector(".list-card");
+  if (card) {
+    const rect = card.getBoundingClientRect();
+    maskEl.classList.add("overlay-rect");
+    maskEl.style.left = rect.left + "px";
+    maskEl.style.top = rect.top + "px";
+    maskEl.style.right = Math.max(0, window.innerWidth - rect.right) + "px";
+    maskEl.style.bottom = Math.max(0, window.innerHeight - rect.bottom) + "px";
+  }
   let stopped = false;
   document.getElementById("close").onclick = () => { stopped = true; closeModal(); };
-  document.getElementById("stop").onclick = () => api(`/api/runs/${id}/stop`, { method: "POST", body: {} });
   const tick = async () => {
     if (stopped) return;
     const [data, detail] = await Promise.all([
@@ -2090,8 +2193,8 @@ async function showLog(id) {
       const cost = runDuration(item);
       meta.textContent = [
         `状态 ${({ success: "成功", failed: "失败", running: "运行中", queued: "排队", stopped: "已停止" }[item.status] || item.status || "—")}`,
-        item.started_at ? `开始 ${item.started_at}` : "",
-        cost ? `时长 ${cost}` : "",
+        item.started_at ? `开始 ${stampShort(item.started_at)}` : "",
+        cost ? `运行时长 ${cost}` : "",
       ].filter(Boolean).join(" · ");
     }
     box.textContent = data.text || "等待输出…";

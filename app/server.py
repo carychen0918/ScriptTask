@@ -193,13 +193,14 @@ def _task_values(data, user, existing=None):
         raise engine.AppError("调度方式不正确")
     interval_sec = int(data.get("interval_sec") or 0)
     timeout_sec = int(data.get("timeout_sec") or 0)
+    silent_timeout_sec = int(data.get("silent_timeout_sec") or 0)
     retry = int(data.get("retry") or 0)
     max_instances = int(data.get("max_instances") or 1)
     if not 1 <= max_instances <= 20:
         raise engine.AppError("并发实例数需要在 1 到 20 之间")
     if not 0 <= retry <= 10:
         raise engine.AppError("重试次数需要在 0 到 10 之间")
-    if timeout_sec < 0 or interval_sec < 0:
+    if timeout_sec < 0 or interval_sec < 0 or silent_timeout_sec < 0:
         raise engine.AppError("时间不能为负数")
     same = db.one("SELECT id FROM tasks WHERE name=? AND id!=?", (name, int(existing["id"]) if existing else 0))
     if same:
@@ -238,6 +239,7 @@ def _task_values(data, user, existing=None):
         "node_id": node_id,
         "next_run_at": next_run,
         "workdir": (data.get("workdir") or "").strip()[:300],
+        "silent_timeout_sec": silent_timeout_sec,
     }
 
 
@@ -792,6 +794,8 @@ def list_tasks(h):
     nodes = {row["id"]: row for row in db.query("SELECT * FROM worker_nodes")}
     keyword = h.q("q").strip().lower()
     before = h.q("before")
+    active_ids = {row["task_id"] for row in db.query("SELECT DISTINCT task_id FROM runs WHERE status IN ('running','queued') AND task_id IS NOT NULL")}
+    script_cache = {}
     items = []
     for row in db.query("SELECT * FROM tasks ORDER BY id DESC"):
         if not access.task_visible(h.user, row, projects):
@@ -813,11 +817,12 @@ def list_tasks(h):
         else:
             row["node_name"] = "本机"
             row["node_status"] = "online"
-        row["script_path"] = engine.task_script_path(row, node)
+        row["script_path"] = engine.task_script_path(row, node, script_cache)
         last = db.one("SELECT id, status, started_at, finished_at FROM runs WHERE task_id=? ORDER BY id DESC LIMIT 1", (row["id"],))
         row["last_run_id"] = last["id"] if last else None
         row["last_started_at"] = (last or {}).get("started_at") or ""
         row["last_finished_at"] = (last or {}).get("finished_at") or ""
+        row["active"] = row["id"] in active_ids
         items.append(row)
     h.send_json({"ok": True, "items": items})
 
@@ -830,20 +835,20 @@ def save_task(h, id=None):
     if existing:
         db.execute(
             """UPDATE tasks SET name=?, description=?, project_id=?, env_id=?, command=?, schedule_type=?, interval_sec=?, cron_expr=?,
-               run_at=?, depends_on=?, enabled=?, timeout_sec=?, retry=?, max_instances=?, node_id=?, next_run_at=?, workdir=?, updated_at=? WHERE id=?""",
+               run_at=?, depends_on=?, enabled=?, timeout_sec=?, retry=?, max_instances=?, node_id=?, next_run_at=?, workdir=?, silent_timeout_sec=?, updated_at=? WHERE id=?""",
             (*values.values(), stamp, existing["id"]),
         )
         task_id = existing["id"]
     else:
         task_id = db.execute(
             """INSERT INTO tasks(name, description, project_id, env_id, command, schedule_type, interval_sec, cron_expr, run_at, depends_on,
-               enabled, timeout_sec, retry, max_instances, node_id, owner_id, next_run_at, workdir, last_status, created_at, updated_at)
-               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+               enabled, timeout_sec, retry, max_instances, node_id, owner_id, next_run_at, workdir, silent_timeout_sec, last_status, created_at, updated_at)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 values["name"], values["description"], values["project_id"], values["env_id"], values["command"],
                 values["schedule_type"], values["interval_sec"], values["cron_expr"], values["run_at"], values["depends_on"],
                 values["enabled"], values["timeout_sec"], values["retry"], values["max_instances"], values["node_id"],
-                user["id"], values["next_run_at"], values["workdir"], "", stamp, stamp,
+                user["id"], values["next_run_at"], values["workdir"], values["silent_timeout_sec"], "", stamp, stamp,
             ),
         )
     h.send_json({"ok": True, "id": task_id, "next_run_at": values["next_run_at"]})
@@ -874,12 +879,40 @@ def _delete_run_rows(rows):
     return len(ids)
 
 
-def delete_task(h, id):
-    task = _must_task(h.require("tasks"), id)
+def _remove_task(task):
     runs = db.query("SELECT id, log_path, status FROM runs WHERE task_id=?", (task["id"],))
     _delete_run_rows(runs)
     db.execute("DELETE FROM tasks WHERE id=?", (task["id"],))
+
+
+def delete_task(h, id):
+    task = _must_task(h.require("tasks"), id)
+    _remove_task(task)
     h.send_json({"ok": True})
+
+
+def delete_tasks(h):
+    """批量删除任务，选中的任务连同执行记录和日志一起删除。"""
+    user = h.require("tasks")
+    data = h.json_body()
+    ids = []
+    for raw in (data.get("ids") or []):
+        try:
+            ids.append(int(raw))
+        except (TypeError, ValueError):
+            continue
+    ids = list(dict.fromkeys(ids))[:100]
+    if not ids:
+        raise engine.AppError("请先选择要删除的任务")
+    projects = {item["id"]: item for item in db.query("SELECT * FROM projects")}
+    marks = ",".join("?" for _ in ids)
+    removed = 0
+    for task in db.query(f"SELECT * FROM tasks WHERE id IN ({marks})", ids):
+        if not access.task_visible(user, task, projects):
+            continue
+        _remove_task(task)
+        removed += 1
+    h.send_json({"ok": True, "removed": removed})
 
 
 def run_task(h, id):
@@ -2375,6 +2408,7 @@ ROUTES = [
     ("POST", re.compile(r"^/api/cron/preview$"), cron_preview),
     ("GET", re.compile(r"^/api/tasks$"), list_tasks),
     ("POST", re.compile(r"^/api/tasks$"), save_task),
+    ("POST", re.compile(r"^/api/tasks/delete$"), delete_tasks),
     ("PUT", re.compile(r"^/api/tasks/(?P<id>\d+)$"), save_task),
     ("DELETE", re.compile(r"^/api/tasks/(?P<id>\d+)$"), delete_task),
     ("POST", re.compile(r"^/api/tasks/(?P<id>\d+)/run$"), run_task),
