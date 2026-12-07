@@ -30,6 +30,39 @@ _stop = threading.Event()
 _last_metric = 0.0
 _syncing = set()
 
+# 脚本在接口调用完成后打印这个标记，调度器立即停止进程并结束本次运行。
+DONE_MARKER = "SCRIPTTASK_DONE"
+
+# 日志里出现这些特征，说明接口调用失败，即使进程退出码为 0 也不能算成功。
+_FAILURE_RULES = [
+    (re.compile(r"Traceback \(most recent call last\)"), "traceback"),
+    (re.compile(r"(?i)(?:https?(?:\s*error|/[\d.]+)?|status(?:_code|\s*code)?|\"code\"|err(?:no|or)?)\s*[=:：]?\s*(4\d\d|5\d\d)\b"), "http"),
+    (re.compile(r"(?i)\b(4\d\d|5\d\d)\s+(?:client|server)\s+error\b"), "http"),
+    (re.compile(r"(?i)\b(4\d\d|5\d\d)\s+(?:bad request|unauthorized|forbidden|not found|method not allowed|too many requests|internal server error|bad gateway|service unavailable|gateway timeout)\b"), "http"),
+]
+
+
+def detect_log_failure(text):
+    """日志里检测到明确失败信号时返回原因，否则返回 None。"""
+    if not text:
+        return None
+    sample = text[-20000:]
+    for pattern, kind in _FAILURE_RULES:
+        match = pattern.search(sample)
+        if not match:
+            continue
+        if kind == "traceback":
+            return "日志中检测到脚本抛出异常（Traceback）"
+        return f"日志中检测到接口返回 HTTP {match.group(1)}"
+    return None
+
+
+def _log_tail(path, limit=20000):
+    try:
+        return path.read_bytes()[-limit:].decode("utf-8", "replace")
+    except OSError:
+        return ""
+
 
 class AppError(Exception):
     def __init__(self, message, code=400):
@@ -249,6 +282,7 @@ def build_environ(env_row):
     merged.update(env_map())
     merged["PYTHONIOENCODING"] = "utf-8"
     merged["PYTHONUTF8"] = "1"
+    merged["PYTHONUNBUFFERED"] = "1"
     python = system.interpreter(env_row)
     bin_dir = str(Path(python).parent)
     merged["PATH"] = bin_dir + os.pathsep + merged.get("PATH", "")
@@ -412,7 +446,11 @@ def _remote_task(run_id, task_id, attempt):
         if run_id in _cancels:
             status, error = "stopped", "已手动停止"
         elif code == 0:
-            status, error = "success", ""
+            failure = detect_log_failure(output)
+            if failure:
+                status, error = "failed", failure
+            else:
+                status, error = "success", ""
         else:
             status, error = "failed", f"退出码 {code}"
     finally:
@@ -463,6 +501,8 @@ def execute_command(run_id, command, cwd, environ, timeout_sec):
         timer = threading.Timer(timeout_sec, killer)
         timer.daemon = True
         timer.start()
+    done_marker = {"value": False}
+    tail = ""
     try:
         with path.open("w", encoding="utf-8", errors="replace") as handle:
             while True:
@@ -470,11 +510,18 @@ def execute_command(run_id, command, cwd, environ, timeout_sec):
                     stopped["value"] = True
                     system.kill_tree(proc.pid)
                     break
-                chunk = proc.stdout.read(4096)
+                chunk = proc.stdout.readline()
                 if not chunk:
                     break
-                handle.write(chunk.decode("utf-8", "replace"))
+                text = chunk.decode("utf-8", "replace")
+                handle.write(text)
                 handle.flush()
+                # 脚本明确打印完成标记：接口调用已结束，立即停止进程树。
+                tail = (tail + text)[-4000:]
+                if DONE_MARKER in tail:
+                    done_marker["value"] = True
+                    system.kill_tree(proc.pid)
+                    break
         code = proc.wait()
         stopped["value"] = stopped["value"] or run_id in _cancels
     finally:
@@ -489,7 +536,16 @@ def execute_command(run_id, command, cwd, environ, timeout_sec):
         return "failed", code, f"超时（{timeout_sec} 秒）"
     if stopped["value"]:
         return "stopped", code, "已手动停止"
+    if done_marker["value"]:
+        # 完成标记触发的结束不按退出码判断，只看日志里有没有失败信号。
+        failure = detect_log_failure(_log_tail(path))
+        if failure:
+            return "failed", code, failure
+        return "success", 0, ""
     if code == 0:
+        failure = detect_log_failure(_log_tail(path))
+        if failure:
+            return "failed", code, failure
         return "success", code, ""
     return "failed", code, f"退出码 {code}"
 
@@ -601,6 +657,10 @@ def agent_result(run_id, status, exit_code, error, log_text):
     path.write_text(log_text or "", encoding="utf-8", errors="replace")
     if run_id in _cancels:
         status = "stopped"
+    elif status == "success":
+        failure = detect_log_failure(log_text)
+        if failure:
+            status, error = "failed", failure
     db.execute(
         "UPDATE runs SET status=?, started_at=COALESCE(started_at, ?), finished_at=?, exit_code=?, error=?, log_path=? WHERE id=?",
         (status, db.now(), db.now(), exit_code, (error or "")[:2000], str(path), run_id),
