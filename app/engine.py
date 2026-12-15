@@ -12,6 +12,7 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 import zipfile
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -199,6 +200,14 @@ def command_script(command):
     return parts[index] if index is not None else ""
 
 
+def _same_filename(left, right):
+    a = unicodedata.normalize("NFC", left or "")
+    b = unicodedata.normalize("NFC", right or "")
+    if os.name == "nt":
+        return a.casefold() == b.casefold()
+    return a == b
+
+
 def _find_script(root, name):
     found = []
     scanned = 0
@@ -207,8 +216,9 @@ def _find_script(root, name):
         if len(Path(dirpath).relative_to(root).parts) > 6:
             dirnames.clear()
             continue
-        if name in filenames:
-            found.append(Path(dirpath) / name)
+        matched = next((item for item in filenames if _same_filename(item, name)), "")
+        if matched:
+            found.append(Path(dirpath) / matched)
             if len(found) >= 8:
                 break
         scanned += len(filenames)
@@ -273,13 +283,12 @@ def prepare_local_command(task):
     if not resolved or not os.path.isfile(resolved):
         return original, base
     parts[index] = resolved
+    head = Path(parts[0]).name.lower()
+    if head in {"python", "python.exe", "python3", "python3.exe"} and task.get("_python"):
+        parts[0] = task["_python"]
     explicit = (task.get("workdir") or "").strip()
     cwd = explicit if explicit and os.path.isdir(explicit) else str(Path(resolved).parent)
-    if os.name == "nt":
-        command = subprocess.list2cmdline(parts)
-    else:
-        command = " ".join(shlex.quote(part) for part in parts)
-    return command, cwd
+    return parts, cwd
 
 
 def project_cwd(project):
@@ -405,6 +414,8 @@ def _local_task(run_id, task_id, attempt):
         finish_run(run_id, "failed", error="任务已删除")
         return
     env_row = db.one("SELECT * FROM environments WHERE id=?", (task["env_id"],)) if task.get("env_id") else None
+    task = dict(task)
+    task["_python"] = system.interpreter(env_row)
     command, cwd = prepare_local_command(task)
     status, code, error = execute_command(
         run_id,
@@ -488,9 +499,8 @@ def execute_command(run_id, command, cwd, environ, timeout_sec, silent_timeout_s
         path.write_text("没有可执行的命令\n", encoding="utf-8")
         return "failed", 1, "没有可执行的命令"
     try:
-        proc = subprocess.Popen(
+        proc = system.popen_command(
             command,
-            shell=True,
             cwd=cwd if cwd and os.path.isdir(cwd) else None,
             env=environ,
             stdout=subprocess.PIPE,

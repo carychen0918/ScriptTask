@@ -1069,7 +1069,7 @@ function taskTable(items, start = 0) {
       esc(nodeLabel),
       `<span class="nowrap">${esc((item.created_at || "").slice(0, 19))}</span>`,
       `<span class="nowrap">${esc((item.next_run_at || "—").replace("T", " ").slice(0, 19))}</span>`,
-      item.enabled || item.active ? pill("running") : `<span class="pill">已停止</span>`,
+      taskStatePill(item),
       `<div class="ops">
         <button class="btn small primary" data-run="${item.id}">运行一次</button>
         <button class="btn small" data-edit="${item.id}">编辑</button>
@@ -1080,10 +1080,16 @@ function taskTable(items, start = 0) {
   });
   return table([`<input type="checkbox" id="task-all" title="全选当前页">`, "序号", "任务", "工作目录", "环境", "调度", "调度节点", "创建时间", "下次执行", "状态", "操作"], rows);
 }
+function taskStatePill(item) {
+  if (item.active) return pill("running");
+  if (!item.enabled) return `<span class="pill">已停止</span>`;
+  if (item.last_status) return pill(item.last_status);
+  return `<span class="pill queued">等待中</span>`;
+}
 function paintTaskStatus(button, item) {
   const tr = button.closest("tr");
   if (tr && tr.cells.length >= 10) {
-    tr.cells[9].innerHTML = item.enabled || item.active ? pill("running") : `<span class="pill">已停止</span>`;
+    tr.cells[9].innerHTML = taskStatePill(item);
   }
 }
 function paintTaskRow(button, item) {
@@ -2162,23 +2168,47 @@ async function loadHistory(id) {
   if (!box) return;
   box.innerHTML = `<b>运行历史</b>` + table(["编号", "触发", "状态", "开始", "错误"], data.items.map((item) => [item.id, esc(item.trigger), pill(item.status), esc(stampShort(item.started_at)), esc(item.error || "")]));
 }
+function placeLogViewer(maskEl) {
+  const bar = document.querySelector(".query-bar");
+  const main = document.querySelector(".main");
+  const mainRect = main ? main.getBoundingClientRect() : { left: 0, right: window.innerWidth };
+  let top = bar ? Math.round(bar.getBoundingClientRect().bottom + 8) : 72;
+  const minHeight = 280;
+  if (top < 8) top = 8;
+  if (window.innerHeight - top < minHeight) top = Math.max(8, window.innerHeight - minHeight);
+  maskEl.classList.add("overlay-rect");
+  maskEl.style.left = Math.max(0, Math.round(mainRect.left)) + "px";
+  maskEl.style.top = top + "px";
+  maskEl.style.right = Math.max(8, Math.round(window.innerWidth - mainRect.right)) + "px";
+  maskEl.style.bottom = "12px";
+  const dialog = maskEl.querySelector(".dialog");
+  const log = maskEl.querySelector(".log");
+  if (!dialog || !log) return;
+  const title = dialog.querySelector("h3");
+  const meta = dialog.querySelector(".muted");
+  const actions = dialog.querySelector(".actions");
+  const chrome = (title ? title.offsetHeight : 0) + (meta ? meta.offsetHeight : 0) + (actions ? actions.offsetHeight : 0) + 56;
+  const room = Math.max(160, window.innerHeight - top - 12 - chrome);
+  log.style.height = room + "px";
+  log.style.maxHeight = room + "px";
+}
 async function showLog(id) {
-  modal(`<h3>执行日志 #${id}</h3><p class="muted" id="runmeta">加载中…</p><pre class="log" id="runlog"></pre><div class="actions"><button class="btn" id="close">关闭</button></div>`, true);
+  modal(`<h3>执行日志 #${id}</h3><p class="muted" id="runmeta">加载中…</p><pre class="log" id="runlog"></pre><div class="actions"><a class="btn small" href="/api/runs/${id}/log?download=1">下载</a><button class="btn" id="close">关闭</button></div>`, true);
   const maskEl = document.querySelector("#modal .mask");
   maskEl.classList.add("content-only");
   document.querySelector("#modal .dialog").classList.add("logview");
-  // 只覆盖「任务名称」查询条下面的列表区；找不到列表时退回覆盖内容区。
-  const card = document.querySelector(".list-card");
-  if (card) {
-    const rect = card.getBoundingClientRect();
-    maskEl.classList.add("overlay-rect");
-    maskEl.style.left = rect.left + "px";
-    maskEl.style.top = rect.top + "px";
-    maskEl.style.right = Math.max(0, window.innerWidth - rect.right) + "px";
-    maskEl.style.bottom = Math.max(0, window.innerHeight - rect.bottom) + "px";
-  }
+  const place = () => placeLogViewer(maskEl);
+  place();
+  window.addEventListener("resize", place);
   let stopped = false;
-  document.getElementById("close").onclick = () => { stopped = true; closeModal(); };
+  const finish = () => {
+    if (stopped) return;
+    stopped = true;
+    window.removeEventListener("resize", place);
+    closeModal();
+  };
+  modalDismiss = finish;
+  document.getElementById("close").onclick = finish;
   const tick = async () => {
     if (stopped) return;
     const [data, detail] = await Promise.all([
@@ -2188,16 +2218,26 @@ async function showLog(id) {
     const meta = document.getElementById("runmeta");
     const box = document.getElementById("runlog");
     if (!box) return;
+    const statusText = { success: "成功", failed: "失败", running: "运行中", queued: "排队", stopped: "已停止" };
+    let text = data.text || "";
+    const cap = 1500;
+    const lines = text ? text.split("\n") : [];
+    const clipped = lines.length > cap;
+    if (clipped) text = lines.slice(-cap).join("\n");
     if (meta && detail?.item) {
       const item = { ...detail.item, status: data.status || detail.item.status };
       const cost = runDuration(item);
       meta.textContent = [
-        `状态 ${({ success: "成功", failed: "失败", running: "运行中", queued: "排队", stopped: "已停止" }[item.status] || item.status || "—")}`,
+        `状态 ${statusText[item.status] || item.status || "—"}`,
         item.started_at ? `开始 ${stampShort(item.started_at)}` : "",
         cost ? `运行时长 ${cost}` : "",
+        clipped ? `日志较长，仅显示末尾 ${cap} 行，全文请下载` : "",
       ].filter(Boolean).join(" · ");
+    } else if (meta && clipped) {
+      meta.textContent = `日志较长，仅显示末尾 ${cap} 行，全文请下载`;
     }
-    box.textContent = data.text || "等待输出…";
+    box.textContent = text || "等待输出…";
+    place();
     box.scrollTop = box.scrollHeight;
     if (data.status === "running" || data.status === "queued") setTimeout(tick, 1000);
   };

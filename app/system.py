@@ -1,6 +1,8 @@
 """本机资源、解释器探测与进程树结束。不依赖第三方库。"""
 
 import os
+import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -182,3 +184,30 @@ def inside(root, target):
 
 def hidden_creationflags():
     return subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+
+
+_SHELL_META = re.compile(r"[&|<>^]")
+
+
+def command_invocation(command):
+    """把命令拆成参数列表，避免 Windows 命令行按系统代码页弄坏中文文件名。
+
+    含管道、重定向时仍走 shell。Windows 上把整条命令作为 cmd.exe 的一个参数传入，
+    不再套一层会被代码页转坏的引号。
+    """
+    if isinstance(command, (list, tuple)):
+        return list(command), False
+    text = str(command or "")
+    if _SHELL_META.search(text):
+        if os.name == "nt":
+            return ["cmd.exe", "/d", "/s", "/c", text], False
+        return text, True
+    parts = shlex.split(text, posix=(os.name != "nt")) if text.strip() else []
+    if not parts:
+        return text, True
+    return parts, False
+
+
+def popen_command(command, **kwargs):
+    argv, shell = command_invocation(command)
+    return subprocess.Popen(argv, shell=shell, **kwargs)

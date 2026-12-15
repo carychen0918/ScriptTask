@@ -76,9 +76,8 @@ def _run(master, token, job, cwd):
     env["PYTHONUTF8"] = "1"
     timeout = int(job.get("timeout_sec") or 0)
     try:
-        proc = subprocess.Popen(
+        proc = system.popen_command(
             job.get("command") or "",
-            shell=True,
             cwd=cwd if cwd and os.path.isdir(cwd) else None,
             env=env,
             stdout=subprocess.PIPE,
