@@ -15,6 +15,7 @@ const state = {
   logPageSize: 10,
   taskPage: 1,
   taskQuery: "",
+  taskStatus: "",
   taskBefore: "",
   navOpen: null,
 };
@@ -273,16 +274,21 @@ const PAGES = {
   },
   async tasks() {
     const qEl = document.getElementById("q");
+    const statusEl = document.getElementById("task-status");
     if (qEl && state.page === "tasks") state.taskQuery = qEl.value;
+    if (statusEl && state.page === "tasks") state.taskStatus = statusEl.value;
     const q = (state.taskQuery || "").trim().toLowerCase();
+    const status = state.taskStatus || "";
     const [tasks, envs, nodes] = await Promise.all([api("/api/tasks"), api("/api/envs"), api("/api/nodes")]);
     state.cache = { tasks: tasks.items, envs: envs.items, nodes: nodes.items.filter((item) => !item.local) };
-    const visible = tasks.items.filter((item) => !q || item.name.toLowerCase().includes(q));
+    const statuses = [["", "全部状态"], ["running", "运行中"], ["success", "成功"], ["failed", "失败"], ["queued", "排队"], ["stopped", "已停止"], ["waiting", "等待中"]];
+    const visible = tasks.items.filter((item) => (!q || item.name.toLowerCase().includes(q)) && (!status || taskRunStatusKey(item) === status));
     const kept = document.querySelector(".list-scroll")?.scrollTop || 0;
     document.getElementById("content").innerHTML = `
       <div class="query-bar">
         <div class="query-filters">
           <label class="q-field"><span>任务名称</span><input id="q" placeholder="输入任务名称" value="${esc(state.taskQuery || "")}"></label>
+          <label class="q-field"><span>运行状态</span><select id="task-status">${statuses.map(([value, label]) => `<option value="${value}" ${value === status ? "selected" : ""}>${label}</option>`).join("")}</select></label>
           ${refreshSelect()}
           <button class="btn primary" id="filter">查询</button>
           <button class="btn" id="reset-query">重置查询</button>
@@ -292,11 +298,14 @@ const PAGES = {
       ${taskListCard(visible)}`;
     const scroller = document.querySelector(".list-scroll");
     if (scroller) scroller.scrollTop = kept;
-    document.getElementById("filter").onclick = () => { state.taskQuery = val("q"); state.taskPage = 1; PAGES.tasks(); };
+    document.getElementById("filter").onclick = () => { state.taskQuery = val("q"); state.taskStatus = val("task-status"); state.taskPage = 1; PAGES.tasks(); };
     document.getElementById("reset-query").onclick = () => {
       const input = document.getElementById("q");
       if (input) input.value = "";
+      const statusInput = document.getElementById("task-status");
+      if (statusInput) statusInput.value = "";
       state.taskQuery = "";
+      state.taskStatus = "";
       state.taskPage = 1;
       PAGES.tasks();
     };
@@ -1080,11 +1089,25 @@ function taskTable(items, start = 0) {
   });
   return table([`<input type="checkbox" id="task-all" title="全选当前页">`, "序号", "任务", "工作目录", "环境", "调度", "调度节点", "创建时间", "下次执行", "状态", "操作"], rows);
 }
+function taskRunStatusKey(item) {
+  if (item.active) return "running";
+  if (!item.enabled) return "stopped";
+  if (item.last_status) return item.last_status;
+  return "waiting";
+}
 function taskStatePill(item) {
   if (item.active) return pill("running");
   if (!item.enabled) return `<span class="pill">已停止</span>`;
   if (item.last_status) return pill(item.last_status);
   return `<span class="pill queued">等待中</span>`;
+}
+function refreshTasksIfFilteredOut(item) {
+  if (state.page !== "tasks" || !item) return;
+  const q = (state.taskQuery || "").trim().toLowerCase();
+  const status = state.taskStatus || "";
+  if (!status) return;
+  if ((!q || item.name.toLowerCase().includes(q)) && taskRunStatusKey(item) === status) return;
+  PAGES.tasks();
 }
 function paintTaskStatus(button, item) {
   const tr = button.closest("tr");
@@ -1108,10 +1131,12 @@ async function watchTaskRun(item, runId) {
       setTimeout(() => watchTaskRun(item, runId), 2000);
       return;
     }
+    if (status) item.last_status = status;
   } catch { /* 查询失败也按结束处理 */ }
   item.active = false;
   const button = document.querySelector(`[data-run="${item.id}"]`);
   if (button) paintTaskStatus(button, item);
+  refreshTasksIfFilteredOut(item);
 }
 function bindTasks() {
   document.querySelectorAll("[data-run]").forEach((button) => button.onclick = async () => {
@@ -1121,6 +1146,7 @@ function bindTasks() {
       item.active = true;
       paintTaskStatus(button, item);
       watchTaskRun(item, data.run_id);
+      refreshTasksIfFilteredOut(item);
     }
     // 不弹日志窗口，只看状态变化；日志到记录列表查看。
     toast("已开始，记录 " + data.run_id);
@@ -1146,6 +1172,7 @@ function bindTasks() {
       item.next_run_at = data.next_run_at || "";
       paintTaskRow(button, item);
       toast(item.enabled ? "已启用" : "已停止");
+      refreshTasksIfFilteredOut(item);
     } catch (error) {
       item.enabled = before.enabled;
       item.next_run_at = before.next_run_at;
