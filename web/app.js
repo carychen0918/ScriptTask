@@ -227,7 +227,15 @@ function pageFromHash() {
   const page = decodeURIComponent((location.hash || "").replace(/^#/, "").split("/")[0] || "");
   return TITLES[page] ? page : "";
 }
+function dismissModal() {
+  if (modalDismiss) modalDismiss();
+  else {
+    const root = document.getElementById("modal");
+    if (root && !root.hidden) closeModal();
+  }
+}
 async function go(page) {
+  dismissModal();
   if (!TITLES[page]) page = "dashboard";
   state.page = page;
   state.title = TITLES[page];
@@ -2211,16 +2219,17 @@ function placeLogViewer(maskEl) {
   const dialog = maskEl.querySelector(".dialog");
   const log = maskEl.querySelector(".log");
   if (!dialog || !log) return;
-  const title = dialog.querySelector("h3");
-  const meta = dialog.querySelector(".muted");
+  const head = dialog.querySelector(".log-head");
   const actions = dialog.querySelector(".actions");
-  const chrome = (title ? title.offsetHeight : 0) + (meta ? meta.offsetHeight : 0) + (actions ? actions.offsetHeight : 0) + 56;
-  const room = Math.max(160, window.innerHeight - top - 12 - chrome);
+  const style = getComputedStyle(dialog);
+  const pad = (parseFloat(style.paddingTop) || 0) + (parseFloat(style.paddingBottom) || 0);
+  const used = (head ? head.offsetHeight : 0) + (actions ? actions.offsetHeight : 0) + pad + 24;
+  const room = Math.max(160, dialog.clientHeight - used);
   log.style.height = room + "px";
   log.style.maxHeight = room + "px";
 }
 async function showLog(id) {
-  modal(`<h3>执行日志 #${id}</h3><p class="muted" id="runmeta">加载中…</p><pre class="log" id="runlog"></pre><div class="actions"><a class="btn small" href="/api/runs/${id}/log?download=1">下载</a><button class="btn" id="close">关闭</button></div>`, true);
+  modal(`<div class="log-head"><div><h3>执行日志 #${id}</h3><p class="muted" id="runmeta">加载中…</p></div><button class="btn" id="close">关闭</button></div><pre class="log" id="runlog"></pre><div class="actions"><a class="btn small" href="/api/runs/${id}/log?download=1">下载</a><button class="btn" id="close-bottom">关闭</button></div>`, true);
   const maskEl = document.querySelector("#modal .mask");
   maskEl.classList.add("content-only");
   document.querySelector("#modal .dialog").classList.add("logview");
@@ -2236,6 +2245,7 @@ async function showLog(id) {
   };
   modalDismiss = finish;
   document.getElementById("close").onclick = finish;
+  document.getElementById("close-bottom").onclick = finish;
   const tick = async () => {
     if (stopped) return;
     const [data, detail] = await Promise.all([
@@ -2319,5 +2329,12 @@ document.addEventListener("keydown", (event) => {
   if (event.key !== "Escape") return;
   if (modalDismiss) modalDismiss();
   else closeModal();
+});
+document.addEventListener("pointerdown", (event) => {
+  const root = document.getElementById("modal");
+  if (!root || root.hidden) return;
+  const dialog = root.querySelector(".dialog.logview");
+  if (!dialog || dialog.contains(event.target)) return;
+  dismissModal();
 });
 boot();
